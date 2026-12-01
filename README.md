@@ -6,6 +6,9 @@
 
 Open a folder, cull photos one-handed with arrow keys (with smart **RAW+JPG pairing**), flag shots natively via `.rrdata` sidecars, and jump straight into **RapidRAW** for editing — completely catalog-free.
 
+<p align="center">
+  <img src="docs/screenshot-loupe.png" alt="RapidSelect loupe view with RAW+JPG pairing, collapsed series stacks, and culling toolbar" width="100%" />
+</p>
 
 ## Features
 
