@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=RapidSelect
+Comment=Fast folder-based image selector & culling companion for RapidRAW
+Comment[de]=Schnelle, ordnerbasierte Bildauswahl für RapidRAW
+Exec=rapidselect %F
+Icon=rapidselect
+Terminal=false
+Type=Application
+Categories=Graphics;Photography;Viewer;
+MimeType=inode/directory;image/jpeg;image/png;image/webp;image/tiff;image/x-sony-arw;image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-fuji-raf;image/x-olympus-orf;image/x-panasonic-rw2;image/x-adobe-dng;
+StartupWMClass=rapidselect

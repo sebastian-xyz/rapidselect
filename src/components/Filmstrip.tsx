@@ -1,0 +1,347 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { AlertTriangle, Ban, Check, Flag, Layers, Star } from "lucide-react";
+import { useGalleryStore, useVisibleShots } from "../store/useGalleryStore";
+import { buildFilmstripEntries, useSeriesStore, type FilmstripEntry } from "../store/useSeriesStore";
+import { useT } from "../i18n";
+import { formatBoundaryTooltip, getSeriesStyle } from "../utils/seriesStyle";
+import { colorDotClass, mediaUrl, type FilmstripStackMode } from "../types/gallery";
+
+const loadedStripPaths = new Set<string>();
+
+function StripImage({ path, alt }: { path: string; alt: string }) {
+  const [retry, setRetry] = useState(0);
+  const [loaded, setLoaded] = useState(() => loadedStripPaths.has(path));
+  const imgRef = useRef<HTMLImageElement>(null);
+  const retryTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      loadedStripPaths.add(path);
+      setLoaded(true);
+    }
+    return () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, [path, retry]);
+
+  const src = retry === 0 ? mediaUrl("strip", path) : `${mediaUrl("strip", path)}&r=${retry}`;
+  const isLoaded = loaded || loadedStripPaths.has(path);
+
+  return (
+    <img
+      ref={imgRef}
+      src={src}
+      alt={alt}
+      decoding="async"
+      onLoad={() => {
+        loadedStripPaths.add(path);
+        setLoaded(true);
+      }}
+      onError={() => {
+        if (retry < 3) {
+          if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+          const delay = 220 * (retry + 1);
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            setRetry((r) => r + 1);
+          }, delay);
+        }
+      }}
+      className={`w-full h-full object-cover transition-opacity duration-100 ${
+        isLoaded ? "opacity-100" : "opacity-0"
+      }`}
+    />
+  );
+}
+
+export function Filmstrip() {
+  const t = useT();
+  const folderPath = useGalleryStore((s) => s.folderPath);
+  const immichGeneration = useGalleryStore((s) => s.immichGeneration);
+  const activeId = useGalleryStore((s) => s.activeId);
+  const setActiveId = useGalleryStore((s) => s.setActiveId);
+  const sortBy = useGalleryStore((s) => s.sortBy);
+  const seriesEnabled = useGalleryStore((s) => s.settings.seriesEnabled ?? true);
+  const stackMode: FilmstripStackMode = useGalleryStore(
+    (s) => s.settings.filmstripStackMode ?? "collapsed",
+  );
+  const settingsProfile = useGalleryStore((s) => s.settings.shootingProfile ?? "general");
+  const settingsOverrides = useGalleryStore((s) => s.settings.seriesOverrides);
+
+  const byId = useSeriesStore((s) => s.byId);
+  const byPath = useSeriesStore((s) => s.byPath);
+  const dismissedIds = useSeriesStore((s) => s.dismissedIds);
+  const pendingClusterSizes = useSeriesStore((s) => s.pendingClusterSizes);
+  const presets = useSeriesStore((s) => s.presets);
+  const sessionProfile = useSeriesStore((s) => s.sessionProfile);
+  const sessionOverrides = useSeriesStore((s) => s.sessionOverrides);
+
+  const visible = useVisibleShots();
+
+  const effectiveCut = useMemo(() => {
+    const prof = sessionProfile ?? settingsProfile;
+    const ov = sessionOverrides ?? settingsOverrides ?? {};
+    const preset = presets.find((p) => p.profile === prof);
+    return ov.cut ?? preset?.cut ?? 0.35;
+  }, [presets, sessionOverrides, sessionProfile, settingsOverrides, settingsProfile]);
+
+  const entries = useMemo<FilmstripEntry[]>(() => {
+    if (!seriesEnabled) {
+      return visible.map((shot) => ({ kind: "single", shot }));
+    }
+    return buildFilmstripEntries(
+      visible,
+      byId,
+      byPath,
+      dismissedIds,
+      activeId,
+      stackMode,
+      sortBy,
+    );
+  }, [activeId, byId, byPath, dismissedIds, seriesEnabled, sortBy, stackMode, visible]);
+
+  const activeEntryIdx = useMemo(
+    () =>
+      entries.findIndex((e) =>
+        e.kind === "single" ? e.shot.id === activeId : e.shots.some((s) => s.id === activeId),
+      ),
+    [activeId, entries],
+  );
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const virtualizer = useVirtualizer({
+    horizontal: true,
+    count: entries.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 116,
+    overscan: 5,
+  });
+
+  useEffect(() => {
+    loadedStripPaths.clear();
+  }, [folderPath, immichGeneration]);
+
+  // Instant scroll alignment (no smooth animation lag during fast arrow-key scrubbing)
+  useEffect(() => {
+    if (activeEntryIdx >= 0) {
+      virtualizer.scrollToIndex(activeEntryIdx, { align: "auto", behavior: "auto" });
+    }
+  }, [activeEntryIdx, entries.length, virtualizer]);
+
+  if (visible.length === 0) return null;
+
+  return (
+    <div className="h-[112px] shrink-0 bg-[var(--ui-bar-sub)] border-t border-[var(--ui-border)] px-2 pt-2 pb-1.5">
+      <div
+        ref={scrollRef}
+        className="h-full w-full overflow-x-auto overflow-y-hidden relative"
+      >
+        <div
+          style={{
+            width: `${virtualizer.getTotalSize()}px`,
+            height: "100%",
+            position: "relative",
+          }}
+        >
+          {virtualizer.getVirtualItems().map((vItem) => {
+            const entry = entries[vItem.index];
+            if (!entry) return null;
+
+            if (entry.kind === "stack") {
+              const { series, cover, shots, pickedCount, rejectedCount } = entry;
+              const style = getSeriesStyle(series.kind);
+              const badgeLabel = style.shortTag
+                ? `${style.shortTag} ${shots.length}`
+                : String(shots.length);
+              const boundaryTip = formatBoundaryTooltip(series.nextBoundary, effectiveCut, t);
+              const stackTitle = [
+                `${t(style.labelKey)} (${shots.length})`,
+                series.tooLong ? t("seriesTooLongHint") : null,
+                boundaryTip,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+
+              return (
+                <div
+                  key={`stack::${series.id}::${cover.id}`}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: `${vItem.size}px`,
+                    height: "100%",
+                    transform: `translateX(${vItem.start}px)`,
+                  }}
+                  className="px-1.5 pt-2 pb-0.5"
+                >
+                  <div className="relative w-full h-full">
+                    {/* Layered stack back cards */}
+                    <div
+                      className={`absolute inset-0 translate-x-1.5 -translate-y-1.5 rounded-lg bg-zinc-800/80 border ${style.stackBack1} pointer-events-none`}
+                    />
+                    <div
+                      className={`absolute inset-0 translate-x-0.5 -translate-y-0.5 rounded-lg bg-zinc-800 border ${style.stackBack2} pointer-events-none`}
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveId(cover.id)}
+                      title={stackTitle}
+                      className={`relative w-full h-full rounded-lg overflow-hidden bg-zinc-900 border-2 ${style.border} ${
+                        series.confirmed ? "border-solid" : "border-dashed"
+                      } hover:brightness-110 transition-all cursor-pointer flex items-center justify-center`}
+                    >
+                      <StripImage key={cover.previewPath} path={cover.previewPath} alt={cover.displayName} />
+
+                      {/* Top-left stack count & type badge */}
+                      <span
+                        className={`absolute top-1 left-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-semibold ${style.text}`}
+                      >
+                        <Layers className="w-2.5 h-2.5" />
+                        <span className="tabular-nums">{badgeLabel}</span>
+                      </span>
+
+                      {series.tooLong && (
+                        <span
+                          title={t("seriesTooLongHint")}
+                          className="absolute top-1 right-1 p-0.5 rounded bg-amber-500/85 text-black"
+                        >
+                          <AlertTriangle className="w-2.5 h-2.5" />
+                        </span>
+                      )}
+
+                      {/* Bottom progress summary */}
+                      <div className="absolute bottom-1 left-1 right-1 flex items-center justify-between px-1.5 py-0.5 rounded bg-black/75 text-[9px] tabular-nums">
+                        <span className="inline-flex items-center gap-0.5 text-emerald-400">
+                          <Check className="w-2.5 h-2.5" />
+                          {pickedCount}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 text-rose-400">
+                          <Ban className="w-2.5 h-2.5" />
+                          {rejectedCount}
+                        </span>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+              );
+            }
+
+            const { shot, series, isOutlier, isSeriesStart, isSeriesEnd } = entry;
+            const isActive = shot.id === activeId;
+            const dotCls = colorDotClass(shot.colorLabel);
+            const style = series ? getSeriesStyle(series.kind) : null;
+            const pendingSize = !series ? pendingClusterSizes[shot.primaryPath] : undefined;
+            const boundaryTip =
+              series && isSeriesEnd
+                ? formatBoundaryTooltip(series.nextBoundary, effectiveCut, t)
+                : undefined;
+
+            return (
+              <div
+                key={shot.id}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: `${vItem.size}px`,
+                  height: "100%",
+                  transform: `translateX(${vItem.start}px)`,
+                }}
+                className={`pt-2 pb-0.5 ${
+                  series
+                    ? `${isSeriesStart ? "pl-2" : "pl-0.5"} ${isSeriesEnd ? "pr-2" : "pr-0.5"}`
+                    : "px-1"
+                }`}
+              >
+                {/* Top series bracket indicator */}
+                {series && style && (
+                  <div
+                    title={boundaryTip}
+                    className={`absolute top-0.5 h-[3px] ${
+                      isSeriesStart ? "left-2 rounded-l-full" : "left-0"
+                    } ${isSeriesEnd ? "right-2 rounded-r-full" : "right-0"} ${
+                      series.confirmed
+                        ? style.bar
+                        : `border-t-2 border-dashed ${style.border}`
+                    }`}
+                  />
+                )}
+                {!series && pendingSize && pendingSize >= 2 && (
+                  <div
+                    title={`≥ ${pendingSize} (${t("seriesPendingLabel")})`}
+                    className="absolute top-0.5 left-1 right-1 h-[3px] rounded-full bg-teal-500/40 animate-pulse"
+                  />
+                )}
+
+                <button
+                  onClick={() => setActiveId(shot.id)}
+                  title={boundaryTip ? `${shot.displayName} · ${boundaryTip}` : shot.displayName}
+                  className={`relative w-full h-full rounded-lg overflow-hidden bg-zinc-900 border-2 transition-all cursor-pointer flex items-center justify-center ${
+                    isActive
+                      ? "border-emerald-500 ring-2 ring-emerald-500/40"
+                      : shot.flag === "pick"
+                        ? "border-emerald-500/80"
+                        : shot.flag === "reject"
+                          ? "border-rose-500/50 opacity-50"
+                          : isOutlier
+                            ? "border-amber-500/45 opacity-60"
+                            : "border-zinc-700/60 hover:border-zinc-500"
+                  }`}
+                >
+                  <StripImage key={shot.previewPath} path={shot.previewPath} alt={shot.displayName} />
+
+                  {/* Top-left pair/raw indicator */}
+                  <span className="absolute top-1 left-1 px-1 py-0.2 rounded bg-black/70 text-[9px] font-semibold text-zinc-200">
+                    {shot.isPair ? "R+J" : shot.rawFile ? shot.rawFile.ext : shot.jpgFile?.ext}
+                  </span>
+
+                  {/* Top-right flag badge */}
+                  {shot.flag === "pick" && (
+                    <span className="absolute top-1 right-1 p-0.5 rounded bg-emerald-600 text-white shadow">
+                      <Flag className="w-2.5 h-2.5" />
+                    </span>
+                  )}
+                  {shot.flag === "reject" && (
+                    <span className="absolute top-1 right-1 p-0.5 rounded bg-rose-600 text-white shadow">
+                      <Ban className="w-2.5 h-2.5" />
+                    </span>
+                  )}
+
+                  {/* Bottom bar: stars + outlier marker + color dot */}
+                  {(shot.rating > 0 || dotCls || isOutlier) && (
+                    <div className="absolute bottom-1 left-1 right-1 flex items-center justify-between px-1 py-0.5 rounded bg-black/65">
+                      <div className="flex items-center gap-0.5">
+                        {shot.rating > 0 && (
+                          <>
+                            <Star className="w-2.5 h-2.5 text-amber-400 fill-amber-400" />
+                            <span className="text-[9px] text-amber-300 font-semibold">
+                              {shot.rating}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {isOutlier && (
+                          <span className="w-2 h-2 rounded-full border border-amber-400 bg-amber-400/30" />
+                        )}
+                        {dotCls && <span className={`w-2 h-2 rounded-full ${dotCls}`} />}
+                      </div>
+                    </div>
+                  )}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}

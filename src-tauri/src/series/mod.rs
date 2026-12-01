@@ -1,0 +1,1458 @@
+pub mod capture;
+pub mod classify;
+pub mod cluster;
+pub mod commands;
+pub mod config;
+pub mod distance;
+pub mod features;
+pub mod fft64;
+
+use rayon::prelude::*;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter};
+
+use crate::integration::immich::{ImmichState, parse_immich_path};
+use crate::preview::{PreviewCache, ProtocolKind};
+use crate::sidecar::{SidecarSummary, parse_series_tag};
+
+use capture::{fnv1a_64, format_series_tag_id};
+use classify::{SeriesKind, classify_series, compute_ev_offsets};
+use cluster::{MergeStep, SeriesBoundary, cluster_log, cut, next_boundary_for, time_clusters};
+use config::{ConfigDiff, SeriesConfig};
+use distance::{DistCache, SeriesItem};
+use features::{FeatureCache, ImageFeatures, compute_local_features, features_from_encoded_bytes};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesDto {
+    pub id: String,
+    pub kind: SeriesKind,
+    pub confidence: f32,
+    pub members: Vec<String>,
+    pub outliers: Vec<String>,
+    pub too_long: bool,
+    pub confirmed: bool,
+    pub orphaned: bool,
+    pub next_boundary: Option<SeriesBoundary>,
+    pub ev_offsets: HashMap<String, f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesClustersEvent {
+    pub generation: u64,
+    pub cluster_sizes: HashMap<String, usize>,
+    pub total_clusters: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesUpdatedEvent {
+    pub generation: u64,
+    pub replace_all: bool,
+    pub cluster_paths: Vec<String>,
+    pub series: Vec<SeriesDto>,
+    pub done: bool,
+}
+
+pub(crate) struct ActiveSeriesSession {
+    pub generation: u64,
+    pub items: Vec<SeriesItem>,
+    pub clusters: Vec<Range<usize>>,
+    /// Merge logs per cluster index (populated progressively as each cluster completes).
+    pub logs: HashMap<usize, Vec<MergeStep>>,
+    /// Weight-independent pairwise caches per cluster index (reused on config changes).
+    pub dist_caches: HashMap<usize, DistCache>,
+    pub completed: bool,
+}
+
+pub struct SeriesState {
+    token: AtomicU64,
+    config: Mutex<SeriesConfig>,
+    pub(crate) feature_cache: Mutex<FeatureCache>,
+    pub(crate) active: Mutex<Option<ActiveSeriesSession>>,
+}
+
+impl Default for SeriesState {
+    fn default() -> Self {
+        Self::new(SeriesConfig::default())
+    }
+}
+
+impl SeriesState {
+    pub fn new(initial_cfg: SeriesConfig) -> Self {
+        Self {
+            token: AtomicU64::new(0),
+            config: Mutex::new(initial_cfg),
+            feature_cache: Mutex::new(FeatureCache::new()),
+            active: Mutex::new(None),
+        }
+    }
+
+    pub fn current_config(&self) -> SeriesConfig {
+        self.config.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn set_config_only(&self, cfg: SeriesConfig) {
+        if let Ok(mut g) = self.config.lock() {
+            *g = cfg;
+        }
+    }
+
+    pub fn current_token(&self) -> u64 {
+        self.token.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_token(&self) -> u64 {
+        self.token.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Cancels any running background series worker and clears the active folder session.
+    pub fn cancel_active(&self) {
+        let _ = self.bump_token();
+        if let Ok(mut g) = self.active.lock() {
+            *g = None;
+        }
+    }
+
+    /// Recomputes series in RAM when profile/slider/settings change, and lazily hydrates
+    /// missing visual features in the background if `max_gap_s` expanded to include prior singletons.
+    pub fn apply_config_change(
+        self: &Arc<Self>,
+        app: &AppHandle,
+        next_cfg: SeriesConfig,
+        preview_cache: &Arc<PreviewCache>,
+        immich: &Arc<ImmichState>,
+    ) {
+        let prev_cfg = self.current_config();
+        let diff = prev_cfg.diff(&next_cfg);
+        self.set_config_only(next_cfg.clone());
+        if diff == ConfigDiff::None {
+            return;
+        }
+
+        // `(primary_path, preview_path, size_bytes, modified_ms)` for prior singletons needing feature extraction
+        let mut missing_features: Vec<(String, String, u64, i64)> = Vec::new();
+
+        let payload = {
+            let Ok(mut guard) = self.active.lock() else {
+                return;
+            };
+            let Some(session) = guard.as_mut() else {
+                return;
+            };
+            if session.generation != self.current_token() {
+                return;
+            }
+
+            match diff {
+                ConfigDiff::None => return,
+                ConfigDiff::CutOrClassifyOnly => {}
+                ConfigDiff::Recluster => {
+                    for (ci, range) in session.clusters.iter().enumerate() {
+                        if !session.logs.contains_key(&ci) || range.len() < 2 {
+                            continue;
+                        }
+                        let cache = session.dist_caches.entry(ci).or_default();
+                        let log = cluster_log(&session.items, range.clone(), &next_cfg, cache);
+                        session.logs.insert(ci, log);
+                    }
+                }
+                ConfigDiff::DropPairCache => {
+                    for (ci, range) in session.clusters.iter().enumerate() {
+                        if !session.logs.contains_key(&ci) || range.len() < 2 {
+                            continue;
+                        }
+                        let cache = session.dist_caches.entry(ci).or_default();
+                        cache.clear_pairs();
+                        let log = cluster_log(&session.items, range.clone(), &next_cfg, cache);
+                        session.logs.insert(ci, log);
+                    }
+                }
+                ConfigDiff::RebuildTimeClusters => {
+                    missing_features = rebuild_time_clusters_and_collect_missing(
+                        session,
+                        &self.feature_cache,
+                        &next_cfg,
+                    );
+                }
+            }
+
+            let all_dtos = build_all_session_dtos(session, &next_cfg);
+            SeriesUpdatedEvent {
+                generation: session.generation,
+                replace_all: true,
+                cluster_paths: Vec::new(),
+                series: all_dtos,
+                done: session.completed && missing_features.is_empty(),
+            }
+        };
+
+        let session_gen = payload.generation;
+        let _ = app.emit("series-updated", payload);
+
+        if !missing_features.is_empty() {
+            let series_state = Arc::clone(self);
+            let app_handle = app.clone();
+            let cache = Arc::clone(preview_cache);
+            let immich_state = Arc::clone(immich);
+
+            tauri::async_runtime::spawn(async move {
+                let is_immich = missing_features
+                    .first()
+                    .is_some_and(|(_, preview, _, _)| parse_immich_path(preview).is_some());
+
+                let mut hydrated: HashMap<String, Arc<ImageFeatures>> = HashMap::new();
+
+                if is_immich {
+                    for (primary, preview, size_bytes, modified_ms) in missing_features {
+                        if series_state.current_token() != session_gen {
+                            return;
+                        }
+                        let Some(preview_id) = parse_immich_path(&preview) else {
+                            continue;
+                        };
+                        if let Ok(img) = immich_state
+                            .fetch_image_cached(
+                                &cache,
+                                ProtocolKind::Strip,
+                                preview_id,
+                                "thumbnail",
+                            )
+                            .await
+                        {
+                            let bytes = Arc::clone(&img.bytes);
+                            let computed = tauri::async_runtime::spawn_blocking(move || {
+                                features_from_encoded_bytes(&bytes, None)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(feat) = computed {
+                                let arc = Arc::new(feat);
+                                if let Ok(mut fc) = series_state.feature_cache.lock() {
+                                    fc.put((preview, size_bytes, modified_ms), Arc::clone(&arc));
+                                }
+                                hydrated.insert(primary, arc);
+                            }
+                        }
+                    }
+                } else {
+                    let series_inner = Arc::clone(&series_state);
+                    let cache_inner = Arc::clone(&cache);
+                    hydrated = tauri::async_runtime::spawn_blocking(move || {
+                        let mut out = HashMap::new();
+                        for chunk in missing_features.chunks(4) {
+                            if series_inner.current_token() != session_gen {
+                                return out;
+                            }
+                            let batch: Vec<_> = chunk
+                                .par_iter()
+                                .map(|(primary, preview, sz, mtime)| {
+                                    if series_inner.current_token() != session_gen {
+                                        return (
+                                            primary.clone(),
+                                            preview.clone(),
+                                            *sz,
+                                            *mtime,
+                                            None,
+                                        );
+                                    }
+                                    let feat = compute_local_features(&cache_inner, preview)
+                                        .or_else(|| {
+                                            if primary != preview {
+                                                compute_local_features(&cache_inner, primary)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .map(Arc::new);
+                                    (primary.clone(), preview.clone(), *sz, *mtime, feat)
+                                })
+                                .collect();
+                            if let Ok(mut fc) = series_inner.feature_cache.lock() {
+                                for (primary, preview, sz, mtime, feat_opt) in batch {
+                                    if let Some(arc) = feat_opt {
+                                        fc.put((preview, sz, mtime), Arc::clone(&arc));
+                                        out.insert(primary, arc);
+                                    }
+                                }
+                            }
+                        }
+                        out
+                    })
+                    .await
+                    .unwrap_or_default();
+                }
+
+                if series_state.current_token() != session_gen {
+                    return;
+                }
+
+                let live_cfg = series_state.current_config();
+                let final_payload = {
+                    let Ok(mut guard) = series_state.active.lock() else {
+                        return;
+                    };
+                    let Some(session) = guard.as_mut() else {
+                        return;
+                    };
+                    if session.generation != session_gen {
+                        return;
+                    }
+                    apply_hydrated_features(session, &hydrated, &live_cfg);
+                    SeriesUpdatedEvent {
+                        generation: session.generation,
+                        replace_all: true,
+                        cluster_paths: Vec::new(),
+                        series: build_all_session_dtos(session, &live_cfg),
+                        done: session.completed,
+                    }
+                };
+                let _ = app_handle.emit("series-updated", final_payload);
+            });
+        }
+    }
+
+    /// Updates `confirmed_tags` on active session items (after confirm/edit/dissolve,
+    /// external sidecar edit, or async Immich metadata batch completion) and re-emits.
+    pub fn sync_confirmed_tags(&self, app: &AppHandle, updates: &[(String, SidecarSummary)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let by_path: HashMap<&str, &[String]> = updates
+            .iter()
+            .map(|(p, s)| (p.as_str(), s.series_tags.as_slice()))
+            .collect();
+        let cfg = self.current_config();
+
+        let payload = {
+            let Ok(mut guard) = self.active.lock() else {
+                return;
+            };
+            let Some(session) = guard.as_mut() else {
+                return;
+            };
+            let mut changed = false;
+            for item in &mut session.items {
+                if let Some(&tags) = by_path.get(item.primary_path.as_str())
+                    && item.confirmed_tags != tags
+                {
+                    item.confirmed_tags = tags.to_vec();
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            SeriesUpdatedEvent {
+                generation: session.generation,
+                replace_all: true,
+                cluster_paths: Vec::new(),
+                series: build_all_session_dtos(session, &cfg),
+                done: session.completed,
+            }
+        };
+
+        let _ = app.emit("series-updated", payload);
+    }
+
+    /// Removes trashed / moved / album-removed paths from the active series session and re-emits.
+    pub fn remove_paths(&self, app: &AppHandle, removed: &[String]) {
+        if removed.is_empty() {
+            return;
+        }
+        let remove_set: HashSet<&str> = removed.iter().map(String::as_str).collect();
+        let cfg = self.current_config();
+
+        let payload = {
+            let Ok(mut guard) = self.active.lock() else {
+                return;
+            };
+            let Some(session) = guard.as_mut() else {
+                return;
+            };
+            let before = session.items.len();
+            session
+                .items
+                .retain(|it| !remove_set.contains(it.primary_path.as_str()));
+            if session.items.len() == before {
+                return;
+            }
+
+            let clusters = time_clusters(&mut session.items, &cfg);
+            session.clusters = clusters;
+            session.logs.clear();
+            session.dist_caches.clear();
+            for (ci, range) in session.clusters.iter().enumerate() {
+                if range.len() < 2 {
+                    continue;
+                }
+                let mut cache = DistCache::default();
+                let log = cluster_log(&session.items, range.clone(), &cfg, &mut cache);
+                session.logs.insert(ci, log);
+                session.dist_caches.insert(ci, cache);
+            }
+
+            SeriesUpdatedEvent {
+                generation: session.generation,
+                replace_all: true,
+                cluster_paths: Vec::new(),
+                series: build_all_session_dtos(session, &cfg),
+                done: session.completed,
+            }
+        };
+
+        let _ = app.emit("series-updated", payload);
+    }
+}
+
+/// Rebuilds time clusters under `next_cfg`, hydrates any newly grouped prior singletons
+/// from `feature_cache` when available, recomputes cluster logs, and returns the remaining
+/// items whose features still need background extraction.
+pub(crate) fn rebuild_time_clusters_and_collect_missing(
+    session: &mut ActiveSeriesSession,
+    feature_cache: &Mutex<FeatureCache>,
+    next_cfg: &SeriesConfig,
+) -> Vec<(String, String, u64, i64)> {
+    let mut missing_features = Vec::new();
+    let clusters = time_clusters(&mut session.items, next_cfg);
+    session.clusters = clusters;
+    session.logs.clear();
+    session.dist_caches.clear();
+
+    if let Ok(mut fc) = feature_cache.lock() {
+        for range in &session.clusters {
+            if range.len() < 2 {
+                continue;
+            }
+            for idx in range.clone() {
+                if session.items[idx].feat.is_some() {
+                    continue;
+                }
+                let key = (
+                    session.items[idx].preview_path.clone(),
+                    session.items[idx].size_bytes,
+                    session.items[idx].modified_ms,
+                );
+                if let Some(hit) = fc.get(&key) {
+                    session.items[idx].feat = Some(hit);
+                } else {
+                    missing_features.push((
+                        session.items[idx].primary_path.clone(),
+                        session.items[idx].preview_path.clone(),
+                        session.items[idx].size_bytes,
+                        session.items[idx].modified_ms,
+                    ));
+                }
+            }
+        }
+    }
+
+    for (ci, range) in session.clusters.iter().enumerate() {
+        if range.len() < 2 {
+            continue;
+        }
+        let mut cache = DistCache::default();
+        let log = cluster_log(&session.items, range.clone(), next_cfg, &mut cache);
+        session.logs.insert(ci, log);
+        session.dist_caches.insert(ci, cache);
+    }
+
+    missing_features
+}
+
+/// Inserts newly hydrated `ImageFeatures` into `session.items` and re-clusters every
+/// multi-shot time cluster touched by the hydrated paths.
+pub(crate) fn apply_hydrated_features(
+    session: &mut ActiveSeriesSession,
+    hydrated: &HashMap<String, Arc<ImageFeatures>>,
+    cfg: &SeriesConfig,
+) {
+    let mut touched_paths = HashSet::new();
+    for item in &mut session.items {
+        if item.feat.is_none()
+            && let Some(arc) = hydrated.get(&item.primary_path)
+        {
+            item.feat = Some(Arc::clone(arc));
+            touched_paths.insert(item.primary_path.clone());
+        }
+    }
+    if touched_paths.is_empty() {
+        return;
+    }
+    for (ci, range) in session.clusters.iter().enumerate() {
+        if range.len() < 2 {
+            continue;
+        }
+        let touches = session.items[range.clone()]
+            .iter()
+            .any(|it| touched_paths.contains(&it.primary_path));
+        if touches {
+            let mut dc = DistCache::default();
+            let log = cluster_log(&session.items, range.clone(), cfg, &mut dc);
+            session.logs.insert(ci, log);
+            session.dist_caches.insert(ci, dc);
+        }
+    }
+}
+
+/// Builds confirmed `SeriesDto`s from `series:<kind>:<id>` sidecar tags.
+/// Confirmed sets form an independent top-priority layer (allowing HDR + Panorama overlays).
+pub(crate) fn build_confirmed_dtos(items: &[SeriesItem], cfg: &SeriesConfig) -> Vec<SeriesDto> {
+    let mut by_tag: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        for tag in &item.confirmed_tags {
+            if parse_series_tag(tag).is_some() {
+                by_tag.entry(tag.clone()).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_tag.len());
+    for (tag, mut indices) in by_tag {
+        let Some((kind_seg, _id)) = parse_series_tag(&tag) else {
+            continue;
+        };
+        let Some(kind) = SeriesKind::from_tag_segment(kind_seg) else {
+            continue;
+        };
+        indices.sort_by(|&a, &b| {
+            (items[a].cap.t_ms, &items[a].primary_path)
+                .cmp(&(items[b].cap.t_ms, &items[b].primary_path))
+        });
+        let members: Vec<String> = indices
+            .iter()
+            .map(|&i| items[i].primary_path.clone())
+            .collect();
+        let ev_offsets = if kind == SeriesKind::Hdr {
+            compute_ev_offsets(items, &indices)
+        } else {
+            HashMap::new()
+        };
+        let orphaned = members.len() < 2;
+        out.push(SeriesDto {
+            id: tag,
+            kind,
+            confidence: 1.0,
+            too_long: members.len() > cfg.max_series_len,
+            members,
+            outliers: Vec::new(),
+            confirmed: true,
+            orphaned,
+            next_boundary: None,
+            ev_offsets,
+        });
+    }
+    out
+}
+
+/// Builds DTOs for a single completed time cluster, excluding members already claimed by
+/// confirmed `series:hdr:*` or `series:stack:*` sets (preventing duplicate/conflicting groups).
+pub(crate) fn build_cluster_dtos(
+    items: &[SeriesItem],
+    clusters: &[Range<usize>],
+    cluster_idx: usize,
+    log: &[MergeStep],
+    cfg: &SeriesConfig,
+) -> Vec<SeriesDto> {
+    let Some(range) = clusters.get(cluster_idx) else {
+        return Vec::new();
+    };
+    let raw_list = cut(range.clone(), log, cfg.cut);
+    let next_cluster_first = clusters.get(cluster_idx + 1).map(|r| r.start);
+
+    // Members locked in confirmed HDR / FocusStack sets are represented by the confirmed layer
+    let locked_paths: HashSet<&str> = items[range.clone()]
+        .iter()
+        .filter(|it| {
+            it.confirmed_tags
+                .iter()
+                .any(|t| matches!(parse_series_tag(t).map(|(k, _)| k), Some("hdr" | "stack")))
+        })
+        .map(|it| it.primary_path.as_str())
+        .collect();
+
+    let mut dtos = Vec::new();
+    for (idx, raw) in raw_list.iter().enumerate() {
+        let unconfirmed_members: Vec<usize> = raw
+            .members
+            .iter()
+            .copied()
+            .filter(|&i| !locked_paths.contains(items[i].primary_path.as_str()))
+            .collect();
+        if unconfirmed_members.len() < 2 {
+            continue;
+        }
+        let filtered_raw = cluster::RawSeries {
+            members: unconfirmed_members.clone(),
+            outliers: raw
+                .outliers
+                .iter()
+                .copied()
+                .filter(|&i| !locked_paths.contains(items[i].primary_path.as_str()))
+                .collect(),
+        };
+
+        let (kind, confidence) = classify_series(items, &filtered_raw, cfg);
+        let first_item = &items[filtered_raw.members[0]];
+        let path_tag = (fnv1a_64(first_item.primary_path.as_bytes()) & 0xffff) as u16;
+        let id = format!(
+            "auto:{}-{path_tag:04x}",
+            format_series_tag_id(first_item.cap.t_ms, first_item.cap.body_hash)
+        );
+        let ev_offsets = if kind == SeriesKind::Hdr {
+            compute_ev_offsets(items, &filtered_raw.members)
+        } else {
+            HashMap::new()
+        };
+        let next_boundary = next_boundary_for(items, log, &raw_list, idx, next_cluster_first);
+
+        dtos.push(SeriesDto {
+            id,
+            kind,
+            confidence,
+            too_long: filtered_raw.members.len() > cfg.max_series_len,
+            members: filtered_raw
+                .members
+                .iter()
+                .map(|&i| items[i].primary_path.clone())
+                .collect(),
+            outliers: filtered_raw
+                .outliers
+                .iter()
+                .map(|&i| items[i].primary_path.clone())
+                .collect(),
+            confirmed: false,
+            orphaned: false,
+            next_boundary,
+            ev_offsets,
+        });
+    }
+
+    dtos
+}
+
+pub(crate) fn build_all_session_dtos(
+    session: &ActiveSeriesSession,
+    cfg: &SeriesConfig,
+) -> Vec<SeriesDto> {
+    let mut out = build_confirmed_dtos(&session.items, cfg);
+    for (ci, _) in session.clusters.iter().enumerate() {
+        if let Some(log) = session.logs.get(&ci) {
+            out.extend(build_cluster_dtos(
+                &session.items,
+                &session.clusters,
+                ci,
+                log,
+                cfg,
+            ));
+        }
+    }
+    out
+}
+
+/// Orders cluster indices by proximity to `focus_path` (focus cluster first, then nearest outwards).
+pub(crate) fn clusters_by_priority(
+    items: &[SeriesItem],
+    clusters: &[Range<usize>],
+    focus_path: Option<&str>,
+) -> Vec<usize> {
+    let focus_cluster = focus_path.and_then(|fp| {
+        items
+            .iter()
+            .position(|it| it.primary_path == fp || it.preview_path == fp)
+            .and_then(|item_idx| clusters.iter().position(|r| r.contains(&item_idx)))
+    });
+
+    let mut order: Vec<usize> = (0..clusters.len())
+        .filter(|&ci| clusters[ci].len() >= 2)
+        .collect();
+
+    if let Some(fc) = focus_cluster {
+        order.sort_by_key(|&ci| ci.abs_diff(fc));
+    }
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capture::CaptureInfo;
+    use config::{SeriesOverrides, ShootingProfile};
+    use distance::visual_distance;
+    use features::{FeatureSource, ImageFeatures, extract_features_from_image};
+    use fft64::{THUMB_DIM, THUMB_PIXELS, phase_shift_from_spectra, windowed_spectrum_64};
+    use std::sync::Arc;
+
+    /// Deterministic smooth random scene S×S (2× 5×5 box blur).
+    fn make_scene(seed: u64, s: usize) -> Vec<f32> {
+        let mut x = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % 1000) as f32 / 1000.0
+        };
+        let mut img: Vec<f32> = (0..s * s).map(|_| rnd()).collect();
+        for _ in 0..2 {
+            let mut out = vec![0.0f32; s * s];
+            for y in 0..s {
+                for xx in 0..s {
+                    let (mut acc, mut n) = (0.0f32, 0.0f32);
+                    for dy in -2i32..=2 {
+                        for dx in -2i32..=2 {
+                            let (yy, xq) = (y as i32 + dy, xx as i32 + dx);
+                            if (0..s as i32).contains(&yy) && (0..s as i32).contains(&xq) {
+                                acc += img[yy as usize * s + xq as usize];
+                                n += 1.0;
+                            }
+                        }
+                    }
+                    out[y * s + xx] = acc / n;
+                }
+            }
+            img = out;
+        }
+        let (mn, mx) = img
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+        img.iter().map(|v| (v - mn) / (mx - mn)).collect()
+    }
+
+    fn crop_thumb(
+        sc: &[f32],
+        s: usize,
+        ox: usize,
+        oy: usize,
+        gain: f32,
+        zoom: f32,
+    ) -> Box<[u8; THUMB_PIXELS]> {
+        let mut out = Box::new([0u8; THUMB_PIXELS]);
+        for i in 0..THUMB_PIXELS {
+            let y = ((i / THUMB_DIM) as f32 * zoom) as usize;
+            let x = ((i % THUMB_DIM) as f32 * zoom) as usize;
+            let v = sc[(oy + y) * s + ox + x] * 200.0 * gain + 20.0;
+            out[i] = v.clamp(0.0, 255.0) as u8;
+        }
+        out
+    }
+
+    fn make_item(
+        name: &str,
+        body_hash: u64,
+        t_ms: i64,
+        exposure_s: Option<f32>,
+        f_number: Option<f32>,
+        focal_mm: Option<f32>,
+        thumb: Option<Box<[u8; THUMB_PIXELS]>>,
+    ) -> SeriesItem {
+        let feat = thumb.map(|t| {
+            let mut hist = [0f32; 64];
+            let mut luma_sum = 0f64;
+            for &v in t.iter() {
+                hist[(v >> 2) as usize] += 1.0;
+                luma_sum += f64::from(v);
+            }
+            let inv = 1.0 / (THUMB_PIXELS as f32);
+            for h in &mut hist {
+                *h *= inv;
+            }
+            Arc::new(ImageFeatures {
+                source: FeatureSource::Preview,
+                thumb: t,
+                portrait: false,
+                hist,
+                mean_luma: (luma_sum / THUMB_PIXELS as f64) as f32,
+                sharp: None,
+            })
+        });
+        SeriesItem {
+            shot_id: name.to_string(),
+            primary_path: format!("/shoot/{name}.ARW"),
+            preview_path: format!("/shoot/{name}.JPG"),
+            stem: name.to_string(),
+            cap: CaptureInfo {
+                t_ms,
+                body_hash,
+                exposure_s,
+                f_number,
+                iso: Some(100.0),
+                focal_mm,
+            },
+            feat,
+            size_bytes: 1_000_000,
+            modified_ms: t_ms,
+            confirmed_tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn phase_correlation_finds_exact_shift_and_separates_different_scenes() {
+        let s = 96;
+        let sc = make_scene(1, s);
+        let a = crop_thumb(&sc, s, 10, 10, 1.0, 1.0);
+        let b = crop_thumb(&sc, s, 14, 8, 1.0, 1.0); // content shifts by (-4, +2)
+
+        let mut fa_grid = [0f32; THUMB_PIXELS];
+        let mut fb_grid = [0f32; THUMB_PIXELS];
+        for i in 0..THUMB_PIXELS {
+            fa_grid[i] = f32::from(a[i]);
+            fb_grid[i] = f32::from(b[i]);
+        }
+        let sa = windowed_spectrum_64(&fa_grid);
+        let sb = windowed_spectrum_64(&fb_grid);
+        assert_eq!(phase_shift_from_spectra(&sa, &sb), (-4, 2));
+
+        let shifted = visual_distance(&a, &b, false, 0.25, Some(&sa), Some(&sb));
+        assert!(
+            shifted.dist < 0.05,
+            "shifted frame should match closely: {shifted:?}"
+        );
+
+        let other = crop_thumb(&make_scene(2, s), s, 10, 10, 1.0, 1.0);
+        let diff = visual_distance(&a, &other, false, 0.25, None, None);
+        assert!(
+            diff.dist > 0.5,
+            "different scene should be distant: {diff:?}"
+        );
+    }
+
+    #[test]
+    fn exposure_bracket_with_clipping_stays_similar() {
+        let s = 96;
+        let sc = make_scene(3, s);
+        let dark = crop_thumb(&sc, s, 10, 10, 0.5, 1.0);
+        let bright = crop_thumb(&sc, s, 10, 10, 1.6, 1.0);
+        let v = visual_distance(&dark, &bright, true, 0.25, None, None);
+        assert!(v.dist < 0.25, "exposure bracket should stay similar: {v:?}");
+    }
+
+    #[test]
+    fn segments_burst_with_outlier_second_scene_and_time_gap() {
+        let s = 96;
+        let (a, x, b) = (make_scene(10, s), make_scene(11, s), make_scene(12, s));
+        let mut items = vec![
+            make_item(
+                "01",
+                1,
+                0,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&a, s, 10, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "02",
+                1,
+                400,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&a, s, 11, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "03",
+                1,
+                800,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&a, s, 12, 11, 1.0, 1.0)),
+            ),
+            make_item(
+                "04",
+                1,
+                1200,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&x, s, 10, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "05",
+                1,
+                1600,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&a, s, 12, 12, 1.0, 1.0)),
+            ),
+            make_item(
+                "06",
+                1,
+                2000,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&a, s, 13, 12, 1.0, 1.0)),
+            ),
+            make_item(
+                "07",
+                1,
+                6000,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&b, s, 10, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "08",
+                1,
+                6400,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&b, s, 11, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "09",
+                1,
+                40000,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&b, s, 11, 10, 1.0, 1.0)),
+            ),
+        ];
+        let cfg = SeriesConfig::default();
+        let clusters = time_clusters(&mut items, &cfg);
+        assert_eq!(clusters, vec![0..8, 8..9]);
+
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
+        let series = cut(clusters[0].clone(), &log, cfg.cut);
+        assert_eq!(
+            series,
+            vec![
+                cluster::RawSeries {
+                    members: vec![0, 1, 2, 4, 5],
+                    outliers: vec![3]
+                },
+                cluster::RawSeries {
+                    members: vec![6, 7],
+                    outliers: vec![]
+                },
+            ]
+        );
+        // Cut at 0 -> all singletons; cut > 1 -> single merged cluster
+        assert_eq!(cut(clusters[0].clone(), &log, 0.0).len(), 8);
+        assert_eq!(cut(clusters[0].clone(), &log, 1.1).len(), 1);
+    }
+
+    #[test]
+    fn slow_pan_does_not_chain_forever() {
+        let s = 128;
+        let sc = make_scene(20, s);
+        let mut items: Vec<SeriesItem> = (0..16)
+            .map(|k| {
+                make_item(
+                    &format!("{k:02}"),
+                    1,
+                    k as i64 * 500,
+                    Some(0.01),
+                    Some(8.0),
+                    Some(35.0),
+                    Some(crop_thumb(&sc, s, 5 + 3 * k, 20, 1.0, 1.0)),
+                )
+            })
+            .collect();
+        let cfg = SeriesConfig::default();
+        let clusters = time_clusters(&mut items, &cfg);
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
+        let series = cut(clusters[0].clone(), &log, cfg.cut);
+        assert!(series.len() >= 2, "70% pan should split, got: {series:?}");
+    }
+
+    #[test]
+    fn hdr_bracket_classifies_as_hdr_and_zoom_splits_cleanly() {
+        let s = 96;
+        let sc = make_scene(5, s);
+        let mut items = vec![
+            make_item(
+                "01",
+                1,
+                0,
+                Some(1.0 / 60.0),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc, s, 10, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "02",
+                1,
+                300,
+                Some(1.0 / 240.0),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc, s, 10, 10, 0.3, 1.0)),
+            ),
+            make_item(
+                "03",
+                1,
+                600,
+                Some(1.0 / 15.0),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc, s, 10, 10, 2.2, 1.0)),
+            ),
+            make_item(
+                "04",
+                1,
+                3000,
+                Some(1.0 / 60.0),
+                Some(8.0),
+                Some(50.0),
+                Some(crop_thumb(&sc, s, 10, 10, 1.0, 0.7)),
+            ),
+        ];
+        let cfg = SeriesConfig::default();
+        let clusters = time_clusters(&mut items, &cfg);
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
+        let series = cut(clusters[0].clone(), &log, cfg.cut);
+        assert_eq!(
+            series.iter().map(|s| s.members.clone()).collect::<Vec<_>>(),
+            vec![vec![0, 1, 2], vec![3]]
+        );
+        let (kind, conf) = classify_series(&items, &series[0], &cfg);
+        assert_eq!(kind, SeriesKind::Hdr);
+        assert!(
+            conf >= 0.85,
+            "consistent luminance should yield high HDR confidence: {conf}"
+        );
+
+        let evs = compute_ev_offsets(&items, &series[0].members);
+        assert_eq!(evs["/shoot/01.ARW"], 0.0);
+        assert_eq!(evs["/shoot/02.ARW"], -2.0);
+        assert_eq!(evs["/shoot/03.ARW"], 2.0);
+    }
+
+    #[test]
+    fn manual_lens_hdr_bracket_and_missing_features_never_nan_or_panic() {
+        let s = 96;
+        let sc = make_scene(7, s);
+        let mut items = vec![
+            make_item(
+                "m1",
+                1,
+                0,
+                Some(1.0 / 240.0),
+                None,
+                None,
+                Some(crop_thumb(&sc, s, 10, 10, 0.35, 1.0)),
+            ),
+            make_item(
+                "m2",
+                1,
+                300,
+                Some(1.0 / 60.0),
+                None,
+                None,
+                Some(crop_thumb(&sc, s, 10, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "m3",
+                1,
+                600,
+                Some(1.0 / 15.0),
+                None,
+                None,
+                Some(crop_thumb(&sc, s, 10, 10, 2.0, 1.0)),
+            ),
+            // Frame whose preview failed to decode -> must safely remain a singleton
+            make_item("m4", 1, 900, Some(1.0 / 60.0), None, None, None),
+            // Second body interleaved in time -> separate time cluster
+            make_item(
+                "b2",
+                2,
+                200,
+                Some(1.0 / 60.0),
+                Some(2.8),
+                Some(50.0),
+                Some(crop_thumb(&sc, s, 10, 10, 1.0, 1.0)),
+            ),
+        ];
+        let cfg = SeriesConfig::default();
+        let clusters = time_clusters(&mut items, &cfg);
+        assert_eq!(
+            clusters.len(),
+            2,
+            "two bodies must form distinct time clusters"
+        );
+
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
+        let series = cut(clusters[0].clone(), &log, cfg.cut);
+        assert_eq!(series.len(), 2, "3-shot manual HDR + 1 undecoded singleton");
+        let (kind, _) = classify_series(&items, &series[0], &cfg);
+        assert_eq!(kind, SeriesKind::Hdr);
+    }
+
+    #[test]
+    fn focus_stack_classifier_detects_moving_sharp_plane_and_rejects_flat_burst() {
+        // Synthesize 4 images (640×480) where crisp checkerboard detail moves across 4 horizontal bands
+        let make_focus_img = |sharp_band: usize| -> Arc<ImageFeatures> {
+            let mut rgb = image::RgbImage::from_pixel(640, 480, image::Rgb([110, 115, 120]));
+            let y0 = (sharp_band * 120) as u32;
+            let y1 = y0 + 120;
+            for y in y0..y1 {
+                for x in 0..640 {
+                    let v = if ((x / 2) + (y / 2)) % 2 == 0 {
+                        220
+                    } else {
+                        40
+                    };
+                    rgb.put_pixel(x, y, image::Rgb([v, v, v]));
+                }
+            }
+            Arc::new(extract_features_from_image(image::DynamicImage::ImageRgb8(
+                rgb,
+            )))
+        };
+
+        let items: Vec<SeriesItem> = (0..4)
+            .map(|k| SeriesItem {
+                shot_id: format!("fs{k}"),
+                primary_path: format!("/macro/fs{k}.ARW"),
+                preview_path: format!("/macro/fs{k}.JPG"),
+                stem: format!("fs{k}"),
+                cap: CaptureInfo {
+                    t_ms: k as i64 * 250,
+                    body_hash: 42,
+                    exposure_s: Some(1.0 / 100.0),
+                    f_number: Some(5.6),
+                    iso: Some(100.0),
+                    focal_mm: Some(90.0),
+                },
+                feat: Some(make_focus_img(k)),
+                size_bytes: 500_000,
+                modified_ms: k as i64 * 250,
+                confirmed_tags: Vec::new(),
+            })
+            .collect();
+
+        let raw = cluster::RawSeries {
+            members: vec![0, 1, 2, 3],
+            outliers: Vec::new(),
+        };
+        let cfg = SeriesConfig::default();
+        let (kind, conf) = classify_series(&items, &raw, &cfg);
+        assert_eq!(kind, SeriesKind::FocusStack);
+        assert!(
+            conf >= 0.75,
+            "4 distinct focus owners should yield high confidence: {conf}"
+        );
+
+        // Identical sharpness plane across all 4 shots must NOT classify as a focus stack
+        let flat_feat = make_focus_img(1);
+        let flat_items: Vec<SeriesItem> = items
+            .into_iter()
+            .map(|mut it| {
+                it.feat = Some(Arc::clone(&flat_feat));
+                it
+            })
+            .collect();
+        let (flat_kind, _) = classify_series(&flat_items, &raw, &cfg);
+        assert_eq!(flat_kind, SeriesKind::Similar);
+    }
+
+    #[test]
+    fn confirmed_sets_take_precedence_and_flag_orphans_and_config_diff_tiers() {
+        let s = 96;
+        let sc = make_scene(15, s);
+        let mut i0 = make_item(
+            "c1",
+            1,
+            0,
+            Some(0.01),
+            Some(8.0),
+            Some(35.0),
+            Some(crop_thumb(&sc, s, 10, 10, 1.0, 1.0)),
+        );
+        let mut i1 = make_item(
+            "c2",
+            1,
+            300,
+            Some(0.01),
+            Some(8.0),
+            Some(35.0),
+            Some(crop_thumb(&sc, s, 10, 10, 1.0, 1.0)),
+        );
+        let mut orphan = make_item(
+            "o1",
+            1,
+            50_000,
+            Some(0.01),
+            Some(8.0),
+            Some(35.0),
+            Some(crop_thumb(&sc, s, 10, 10, 1.0, 1.0)),
+        );
+        i0.confirmed_tags
+            .push("series:hdr:20261130-100000-000-aaaa".to_string());
+        i1.confirmed_tags
+            .push("series:hdr:20261130-100000-000-aaaa".to_string());
+        orphan
+            .confirmed_tags
+            .push("series:stack:20261130-100500-000-bbbb".to_string());
+
+        let cfg = SeriesConfig::default();
+        let items = vec![i0, i1, orphan];
+        let confirmed = build_confirmed_dtos(&items, &cfg);
+        assert_eq!(confirmed.len(), 2);
+        let hdr = confirmed
+            .iter()
+            .find(|d| d.kind == SeriesKind::Hdr)
+            .unwrap();
+        assert!(!hdr.orphaned && hdr.confirmed && hdr.members.len() == 2);
+        let stack = confirmed
+            .iter()
+            .find(|d| d.kind == SeriesKind::FocusStack)
+            .unwrap();
+        assert!(stack.orphaned && stack.confirmed && stack.members.len() == 1);
+
+        // ConfigDiff tiers
+        let base = SeriesConfig::preset(ShootingProfile::General);
+        assert_eq!(
+            base.diff(&SeriesConfig::effective(
+                ShootingProfile::General,
+                &SeriesOverrides {
+                    cut: Some(0.45),
+                    ..Default::default()
+                }
+            )),
+            ConfigDiff::CutOrClassifyOnly
+        );
+        assert_eq!(
+            base.diff(&SeriesConfig::effective(
+                ShootingProfile::General,
+                &SeriesOverrides {
+                    patience: Some(4),
+                    ..Default::default()
+                }
+            )),
+            ConfigDiff::Recluster
+        );
+        assert_eq!(
+            base.diff(&SeriesConfig::effective(
+                ShootingProfile::General,
+                &SeriesOverrides {
+                    max_shift: Some(0.15),
+                    ..Default::default()
+                }
+            )),
+            ConfigDiff::DropPairCache
+        );
+        assert_eq!(
+            base.diff(&SeriesConfig::effective(
+                ShootingProfile::General,
+                &SeriesOverrides {
+                    max_gap_s: Some(30.0),
+                    ..Default::default()
+                }
+            )),
+            ConfigDiff::RebuildTimeClusters
+        );
+    }
+
+    #[test]
+    fn heap_clustering_handles_300_frame_timelapse_fast() {
+        let s = 128;
+        let sc = make_scene(9, s);
+        let mut items: Vec<SeriesItem> = (0..300)
+            .map(|k| {
+                make_item(
+                    &format!("{k:03}"),
+                    1,
+                    k as i64 * 2000,
+                    Some(0.5),
+                    Some(8.0),
+                    Some(24.0),
+                    Some(crop_thumb(&sc, s, 10 + (k / 60), 10, 1.0, 1.0)),
+                )
+            })
+            .collect();
+        let cfg = SeriesConfig {
+            max_gap_s: 60.0,
+            ..SeriesConfig::default()
+        };
+        let clusters = time_clusters(&mut items, &cfg);
+        assert_eq!(clusters, vec![0..300]);
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
+        let series = cut(clusters[0].clone(), &log, cfg.cut);
+        assert!(!series.is_empty());
+        assert_eq!(
+            series
+                .iter()
+                .map(|s| s.members.len() + s.outliers.len())
+                .sum::<usize>(),
+            300
+        );
+    }
+
+    #[test]
+    fn auto_series_ids_do_not_collide_at_same_timestamp_and_fallback_capture_supports_confirmed_sets()
+     {
+        let s = 96;
+        let sc_a = make_scene(21, s);
+        let sc_b = make_scene(99, s);
+        // Two distinct series starting at the exact same timestamp (t_ms = 5000) and camera body
+        let mut items = vec![
+            make_item(
+                "a1",
+                7,
+                5000,
+                Some(0.01),
+                Some(4.0),
+                Some(35.0),
+                Some(crop_thumb(&sc_a, s, 8, 8, 1.0, 1.0)),
+            ),
+            make_item(
+                "a2",
+                7,
+                5000,
+                Some(0.01),
+                Some(4.0),
+                Some(35.0),
+                Some(crop_thumb(&sc_a, s, 8, 8, 1.0, 1.0)),
+            ),
+            make_item(
+                "b1",
+                7,
+                5000,
+                Some(0.01),
+                Some(4.0),
+                Some(35.0),
+                Some(crop_thumb(&sc_b, s, 8, 8, 1.0, 1.0)),
+            ),
+            make_item(
+                "b2",
+                7,
+                5000,
+                Some(0.01),
+                Some(4.0),
+                Some(35.0),
+                Some(crop_thumb(&sc_b, s, 8, 8, 1.0, 1.0)),
+            ),
+        ];
+        let cfg = SeriesConfig::default();
+        let clusters = time_clusters(&mut items, &cfg);
+        assert_eq!(clusters, vec![0..4]);
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, 0..4, &cfg, &mut cache);
+        let dtos = build_cluster_dtos(&items, &clusters, 0, &log, &cfg);
+        assert_eq!(
+            dtos.len(),
+            2,
+            "two distinct scenes should split into 2 series"
+        );
+        assert_ne!(
+            dtos[0].id, dtos[1].id,
+            "same-timestamp auto series must have distinct IDs via path tag"
+        );
+
+        // Fallback CaptureInfo (no EXIF timestamp / body_hash = 0) still preserves confirmed sets
+        let mut p1 = make_item("png1", 0, 1_700_000_000_000, None, None, None, None);
+        let mut p2 = make_item("png2", 0, 1_700_000_001_000, None, None, None, None);
+        p1.confirmed_tags
+            .push("series:stack:20261130-150000-000-0000".to_string());
+        p2.confirmed_tags
+            .push("series:stack:20261130-150000-000-0000".to_string());
+        let confirmed = build_confirmed_dtos(&[p1, p2], &cfg);
+        assert_eq!(confirmed.len(), 1);
+        assert!(confirmed[0].confirmed && !confirmed[0].orphaned);
+        assert_eq!(confirmed[0].members.len(), 2);
+    }
+
+    #[test]
+    fn rebuild_time_clusters_hydrates_prior_singletons_from_cache_and_worker() {
+        let s = 96;
+        let sc = make_scene(33, s);
+        let f1 = make_item(
+            "s1",
+            5,
+            0,
+            Some(0.01),
+            Some(8.0),
+            Some(24.0),
+            Some(crop_thumb(&sc, s, 8, 8, 1.0, 1.0)),
+        )
+        .feat
+        .unwrap();
+        let f2 = make_item(
+            "s2",
+            5,
+            25_000,
+            Some(0.01),
+            Some(8.0),
+            Some(24.0),
+            Some(crop_thumb(&sc, s, 9, 8, 1.0, 1.0)),
+        )
+        .feat
+        .unwrap();
+
+        // Two visually identical shots 25s apart -> singletons under General (max_gap_s = 10s), so feat = None
+        let i1 = make_item("s1", 5, 0, Some(0.01), Some(8.0), Some(24.0), None);
+        let i2 = make_item("s2", 5, 25_000, Some(0.01), Some(8.0), Some(24.0), None);
+        let general = SeriesConfig::preset(ShootingProfile::General);
+        let landscape = SeriesConfig::preset(ShootingProfile::Landscape);
+        assert_eq!(general.diff(&landscape), ConfigDiff::RebuildTimeClusters);
+
+        let mut session = ActiveSeriesSession {
+            generation: 1,
+            items: vec![i1.clone(), i2.clone()],
+            clusters: vec![0..1, 1..2],
+            logs: HashMap::new(),
+            dist_caches: HashMap::new(),
+            completed: true,
+        };
+        let cache = Mutex::new(FeatureCache::new());
+
+        // Case 1: Cache miss -> both prior singletons are queued for background hydration
+        let missing = rebuild_time_clusters_and_collect_missing(&mut session, &cache, &landscape);
+        assert_eq!(session.clusters, vec![0..2]);
+        assert_eq!(missing.len(), 2);
+        assert!(
+            build_all_session_dtos(&session, &landscape).is_empty(),
+            "without features, cluster cannot merge yet"
+        );
+
+        // Background hydration completes -> cluster re-runs and produces 1 merged 2-shot series
+        let mut hydrated = HashMap::new();
+        hydrated.insert(i1.primary_path.clone(), Arc::clone(&f1));
+        hydrated.insert(i2.primary_path.clone(), Arc::clone(&f2));
+        apply_hydrated_features(&mut session, &hydrated, &landscape);
+        let dtos = build_all_session_dtos(&session, &landscape);
+        assert_eq!(dtos.len(), 1);
+        assert_eq!(dtos[0].members.len(), 2);
+
+        // Case 2: RAM feature_cache warm -> rebuild hydrates synchronously with zero background misses
+        {
+            let mut fc = cache.lock().unwrap();
+            fc.put((i1.preview_path.clone(), i1.size_bytes, i1.modified_ms), f1);
+            fc.put((i2.preview_path.clone(), i2.size_bytes, i2.modified_ms), f2);
+        }
+        let mut cached_session = ActiveSeriesSession {
+            generation: 2,
+            items: vec![i1, i2],
+            clusters: vec![0..1, 1..2],
+            logs: HashMap::new(),
+            dist_caches: HashMap::new(),
+            completed: true,
+        };
+        let missing_cached =
+            rebuild_time_clusters_and_collect_missing(&mut cached_session, &cache, &landscape);
+        assert!(missing_cached.is_empty());
+        let cached_dtos = build_all_session_dtos(&cached_session, &landscape);
+        assert_eq!(cached_dtos.len(), 1);
+        assert_eq!(cached_dtos[0].members.len(), 2);
+    }
+}
