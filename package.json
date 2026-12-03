@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "audit:deps": "bash scripts/audit-deps.sh",
+    "check:deps": "python3 scripts/check-deps.py",
     "release:linux": "bash scripts/build-release-linux.sh",
     "release:macos": "bash scripts/build-release-macos.sh",
     "preview": "vite preview",
