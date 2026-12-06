@@ -6,6 +6,7 @@ import type {
   ImmichSourceFilter,
   LayoutMode,
   RapidRawDetection,
+  SeriesFilter,
   Shot,
   SidecarSummary,
   SortBy,
@@ -92,6 +93,7 @@ export interface GalleryState extends CullingActions {
   minRating: number;
   colorFilter: string | null;
   editedOnly: boolean;
+  seriesFilter: SeriesFilter;
   layout: LayoutMode;
   zoomed: boolean;
   lightsOut: boolean;
@@ -137,6 +139,7 @@ export interface GalleryState extends CullingActions {
   setMinRating: (minRating: number) => void;
   setColorFilter: (color: string | null) => void;
   setEditedOnly: (editedOnly: boolean) => void;
+  setSeriesFilter: (seriesFilter: SeriesFilter) => void;
   resetAdvancedFilters: () => void;
   togglePickFilter: () => void;
   setLayout: (layout: LayoutMode) => void;

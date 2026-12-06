@@ -1,17 +1,38 @@
 import { useEffect, useRef, useState } from "react";
-import { Filter, SlidersHorizontal, Star } from "lucide-react";
+import { Filter, Layers, SlidersHorizontal, Star } from "lucide-react";
 import { useGalleryStore } from "../store/useGalleryStore";
 import { useT } from "../i18n";
-import { COLOR_LABELS } from "../types/gallery";
+import { COLOR_LABELS, type SeriesFilter } from "../types/gallery";
+
+const SERIES_FILTERS: {
+  id: SeriesFilter;
+  labelKey:
+    | "all"
+    | "seriesFilterAny"
+    | "seriesFilterHdr"
+    | "seriesFilterStack"
+    | "seriesFilterPano"
+    | "seriesFilterUnpicked";
+}[] = [
+  { id: "all", labelKey: "all" },
+  { id: "anySeries", labelKey: "seriesFilterAny" },
+  { id: "unpickedSeries", labelKey: "seriesFilterUnpicked" },
+  { id: "hdr", labelKey: "seriesFilterHdr" },
+  { id: "focusStack", labelKey: "seriesFilterStack" },
+  { id: "panorama", labelKey: "seriesFilterPano" },
+];
 
 export function AdvancedFilterMenu() {
   const t = useT();
   const minRating = useGalleryStore((s) => s.minRating);
   const colorFilter = useGalleryStore((s) => s.colorFilter);
   const editedOnly = useGalleryStore((s) => s.editedOnly);
+  const seriesFilter = useGalleryStore((s) => s.seriesFilter);
+  const seriesEnabled = useGalleryStore((s) => s.settings.seriesEnabled ?? true);
   const setMinRating = useGalleryStore((s) => s.setMinRating);
   const setColorFilter = useGalleryStore((s) => s.setColorFilter);
   const setEditedOnly = useGalleryStore((s) => s.setEditedOnly);
+  const setSeriesFilter = useGalleryStore((s) => s.setSeriesFilter);
   const resetAdvancedFilters = useGalleryStore((s) => s.resetAdvancedFilters);
 
   const [open, setOpen] = useState(false);
@@ -39,7 +60,8 @@ export function AdvancedFilterMenu() {
     };
   }, [open]);
 
-  const hasAdvancedFilter = minRating > 0 || colorFilter !== null || editedOnly;
+  const hasAdvancedFilter =
+    minRating > 0 || colorFilter !== null || editedOnly || seriesFilter !== "all";
 
   return (
     <div ref={rootRef} className="relative">
@@ -129,6 +151,32 @@ export function AdvancedFilterMenu() {
               ))}
             </div>
           </div>
+
+          {/* Series Type Filter */}
+          {seriesEnabled && (
+            <div className="space-y-1.5 pt-1 border-t border-[var(--ui-border)]">
+              <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ui-text-muted)]">
+                <Layers className="w-3 h-3 text-teal-400" />
+                {t("seriesFilterLabel")}
+              </span>
+              <div className="grid grid-cols-3 gap-1">
+                {SERIES_FILTERS.map((sf) => (
+                  <button
+                    key={sf.id}
+                    type="button"
+                    onClick={() => setSeriesFilter(sf.id)}
+                    className={`px-1.5 py-1 rounded text-[10px] font-medium border transition-colors cursor-pointer truncate ${
+                      seriesFilter === sf.id
+                        ? "bg-teal-500/20 border-teal-500/60 text-teal-300"
+                        : "bg-[var(--ui-input)] border-[var(--ui-border)] text-[var(--ui-text-muted)] hover:text-[var(--ui-text)]"
+                    }`}
+                  >
+                    {t(sf.labelKey)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Edited in RapidRAW */}
           <label className="flex items-center gap-2 text-[var(--ui-text)] cursor-pointer pt-1 border-t border-[var(--ui-border)]">

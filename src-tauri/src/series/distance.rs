@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::capture::CaptureInfo;
-use super::config::SeriesConfig;
+use super::config::{SeriesConfig, ShootingProfile};
 use super::features::{FeatureSource, ImageFeatures};
 use super::fft64::{C32, THUMB_DIM, THUMB_PIXELS, phase_shift_candidates, windowed_spectrum_64};
 
@@ -110,7 +110,9 @@ fn high_pass_9x9(src: &[f32; THUMB_PIXELS]) -> [f32; THUMB_PIXELS] {
 }
 
 /// Normalized cross-correlation of `a(x - dx, y - dy)` and `b(x, y)` over their overlap region,
-/// optionally masking out clipped dark/bright pixels (`<= 3` or `>= 252`) in either raw frame.
+/// optionally masking out clipped dark/bright pixels (`<= 3` or `>= 252`) in either raw frame,
+/// and optionally emphasizing the center region (useful for `Portrait` / wildlife bursts where
+/// the subject stays centered while the background shifts due to parallax).
 /// Returns `Some((ncc, valid_pixel_count))`, or `None` if too few valid pixels remain or signal
 /// variance is negligible.
 fn ncc_shifted_opt(
@@ -120,18 +122,27 @@ fn ncc_shifted_opt(
     dx: i32,
     dy: i32,
     min_pixels: usize,
+    center_weighted: bool,
 ) -> Option<(f32, usize)> {
     let dim = THUMB_DIM as i32;
-    let (mut sa, mut sb, mut saa, mut sbb, mut sab, mut n) = (0f64, 0f64, 0f64, 0f64, 0f64, 0usize);
+    let (mut sw, mut sa, mut sb, mut saa, mut sbb, mut sab, mut n) =
+        (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0usize);
 
     let y_start = dy.max(0);
     let y_end = (dim + dy).min(dim);
     let x_start = dx.max(0);
     let x_end = (dim + dx).min(dim);
+    let half = (THUMB_DIM as f64 - 1.0) * 0.5;
 
     for y in y_start..y_end {
         let row_a = ((y - dy) as usize) * THUMB_DIM;
         let row_b = (y as usize) * THUMB_DIM;
+        let ny = if center_weighted {
+            (f64::from(y) - half) / half
+        } else {
+            0.0
+        };
+        let ny2 = ny * ny;
         for x in x_start..x_end {
             let ia = row_a + (x - dx) as usize;
             let ib = row_b + x as usize;
@@ -142,26 +153,33 @@ fn ncc_shifted_opt(
                     continue;
                 }
             }
+            let w = if center_weighted {
+                let nx = (f64::from(x) - half) / half;
+                // Smooth radial weight: 1.0 in center, ~0.25 at corners (downweights background parallax)
+                (1.0 - 0.55 * (nx * nx + ny2)).clamp(0.20, 1.0)
+            } else {
+                1.0
+            };
             let va = f64::from(a[ia]);
             let vb = f64::from(b[ib]);
-            sa += va;
-            sb += vb;
-            saa += va * va;
-            sbb += vb * vb;
-            sab += va * vb;
+            sw += w;
+            sa += w * va;
+            sb += w * vb;
+            saa += w * va * va;
+            sbb += w * vb * vb;
+            sab += w * va * vb;
             n += 1;
         }
     }
 
-    if n < min_pixels {
+    if n < min_pixels || sw <= 1e-6 {
         return None;
     }
-    let nf = n as f64;
-    let mean_a = sa / nf;
-    let mean_b = sb / nf;
-    let cov = sab / nf - mean_a * mean_b;
-    let var_a = (saa / nf - mean_a * mean_a).max(0.0);
-    let var_b = (sbb / nf - mean_b * mean_b).max(0.0);
+    let mean_a = sa / sw;
+    let mean_b = sb / sw;
+    let cov = sab / sw - mean_a * mean_b;
+    let var_a = (saa / sw - mean_a * mean_a).max(0.0);
+    let var_b = (sbb / sw - mean_b * mean_b).max(0.0);
     let denom = (var_a * var_b).sqrt();
     if denom <= 1e-6 || !denom.is_finite() {
         return None;
@@ -177,6 +195,7 @@ pub struct VisualMatch {
 
 /// Evaluates combined luma + local-structure correlation at translation `(dx, dy)`.
 /// Returns combined distance in `[0, 1]` (lower = more similar).
+#[allow(clippy::too_many_arguments)]
 fn score_shift(
     luma_a: &[f32; THUMB_PIXELS],
     luma_b: &[f32; THUMB_PIXELS],
@@ -185,6 +204,7 @@ fn score_shift(
     raw_mask: Option<(&[u8; THUMB_PIXELS], &[u8; THUMB_PIXELS])>,
     dx: i32,
     dy: i32,
+    center_weighted: bool,
 ) -> Option<f32> {
     let min_px = if raw_mask.is_some() {
         // Extreme +4/-4 EV HDR frames can clip 90%+ of the image; ~3% unclipped overlap (~128 px)
@@ -193,8 +213,10 @@ fn score_shift(
     } else {
         THUMB_PIXELS / 4
     };
-    let (ncc_luma, valid_n) = ncc_shifted_opt(luma_a, luma_b, raw_mask, dx, dy, min_px)?;
-    let ncc_hp = ncc_shifted_opt(hp_a, hp_b, raw_mask, dx, dy, min_px).map(|(v, _)| v);
+    let (ncc_luma, valid_n) =
+        ncc_shifted_opt(luma_a, luma_b, raw_mask, dx, dy, min_px, center_weighted)?;
+    let ncc_hp =
+        ncc_shifted_opt(hp_a, hp_b, raw_mask, dx, dy, min_px, center_weighted).map(|(v, _)| v);
 
     let d_luma = (1.0 - ncc_luma).clamp(0.0, 1.0);
     let dist = match ncc_hp {
@@ -222,6 +244,26 @@ pub fn visual_distance(
     cached_spec_a: Option<&[C32; THUMB_PIXELS]>,
     cached_spec_b: Option<&[C32; THUMB_PIXELS]>,
 ) -> VisualMatch {
+    visual_distance_weighted(
+        a,
+        b,
+        exposure_shift,
+        max_shift,
+        cached_spec_a,
+        cached_spec_b,
+        false,
+    )
+}
+
+pub fn visual_distance_weighted(
+    a: &[u8; THUMB_PIXELS],
+    b: &[u8; THUMB_PIXELS],
+    exposure_shift: bool,
+    max_shift: f32,
+    cached_spec_a: Option<&[C32; THUMB_PIXELS]>,
+    cached_spec_b: Option<&[C32; THUMB_PIXELS]>,
+    center_weighted: bool,
+) -> VisualMatch {
     let max_shift_px =
         ((max_shift * (THUMB_DIM as f32)).round() as i32).clamp(0, (THUMB_DIM / 2) as i32);
 
@@ -246,7 +288,16 @@ pub fn visual_distance(
     let mut any_valid = false;
 
     for &(dx, dy) in &candidates {
-        if let Some(d) = score_shift(&luma_a, &luma_b, &hp_a, &hp_b, raw_mask, dx, dy) {
+        if let Some(d) = score_shift(
+            &luma_a,
+            &luma_b,
+            &hp_a,
+            &hp_b,
+            raw_mask,
+            dx,
+            dy,
+            center_weighted,
+        ) {
             any_valid = true;
             if d < best_dist {
                 best_dist = d;
@@ -255,14 +306,14 @@ pub fn visual_distance(
         }
     }
 
-    // Extreme exposure gap where clipped mask left < 8% valid pixels: fall back to histogram-equalized NCC
+    // Extreme exposure gap where clipped mask left < 3% valid pixels: fall back to histogram-equalized NCC
     if exposure_shift && !any_valid {
         let eq_a = to_equalized_grid(a);
         let eq_b = to_equalized_grid(b);
         let eq_hp_a = high_pass_9x9(&eq_a);
         let eq_hp_b = high_pass_9x9(&eq_b);
         for &(dx, dy) in &candidates {
-            if let Some(d) = score_shift(&eq_a, &eq_b, &eq_hp_a, &eq_hp_b, None, dx, dy)
+            if let Some(d) = score_shift(&eq_a, &eq_b, &eq_hp_a, &eq_hp_b, None, dx, dy, false)
                 && d < best_dist
             {
                 best_dist = d;
@@ -283,7 +334,7 @@ pub fn visual_distance(
                 if nx.abs() > max_shift_px {
                     continue;
                 }
-                if let Some(d) = score_shift(&eq_a, &eq_b, &eq_hp_a, &eq_hp_b, None, nx, ny)
+                if let Some(d) = score_shift(&eq_a, &eq_b, &eq_hp_a, &eq_hp_b, None, nx, ny, false)
                     && d < best_dist
                 {
                     best_dist = d;
@@ -317,8 +368,16 @@ pub fn visual_distance(
             if nx.abs() > max_shift_px {
                 continue;
             }
-            if let Some(d) = score_shift(&luma_a, &luma_b, &hp_a, &hp_b, raw_mask, nx, ny)
-                && d < best_dist
+            if let Some(d) = score_shift(
+                &luma_a,
+                &luma_b,
+                &hp_a,
+                &hp_b,
+                raw_mask,
+                nx,
+                ny,
+                center_weighted,
+            ) && d < best_dist
             {
                 best_dist = d;
                 best_shift = (nx, ny);
@@ -396,14 +455,23 @@ impl DistCache {
             && (fa.source == FeatureSource::Thumbnail || fb.source == FeatureSource::Thumbnail);
         let use_exposure_mode = exposure_shift || mixed_sources;
 
+        let center_weighted = !use_exposure_mode && cfg.profile == ShootingProfile::Portrait;
         let vis = if use_exposure_mode {
-            visual_distance(&fa.thumb, &fb.thumb, true, cfg.max_shift, None, None)
+            visual_distance_weighted(&fa.thumb, &fb.thumb, true, cfg.max_shift, None, None, false)
         } else {
             self.ensure_spectrum(key.0, &fa.thumb);
             self.ensure_spectrum(key.1, &fb.thumb);
             let sa = self.spectra.get(&key.0).map(|b| &**b);
             let sb = self.spectra.get(&key.1).map(|b| &**b);
-            visual_distance(&fa.thumb, &fb.thumb, false, cfg.max_shift, sa, sb)
+            visual_distance_weighted(
+                &fa.thumb,
+                &fb.thumb,
+                false,
+                cfg.max_shift,
+                sa,
+                sb,
+                center_weighted,
+            )
         };
 
         let p = PairContent {

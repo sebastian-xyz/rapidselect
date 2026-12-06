@@ -160,6 +160,8 @@ pub async fn analyze_series(
                     clusters: clusters.clone(),
                     logs: HashMap::new(),
                     dist_caches: HashMap::new(),
+                    forced_splits: HashSet::new(),
+                    forced_merges: HashSet::new(),
                     completed: priority.is_empty(),
                 });
             }
@@ -377,6 +379,8 @@ pub async fn analyze_series(
                 clusters: clusters.clone(),
                 logs: HashMap::new(),
                 dist_caches: HashMap::new(),
+                forced_splits: HashSet::new(),
+                forced_merges: HashSet::new(),
                 completed: priority.is_empty(),
             });
         }
@@ -702,5 +706,77 @@ pub fn refresh_confirmed_series(app: AppHandle, state: State<'_, AppState>) -> R
         .unwrap_or_default();
 
     state.series.sync_confirmed_tags(&app, &updates);
+    Ok(())
+}
+
+/// Splits an auto-detected series right between `left_path` and `right_path` for the current session.
+#[tauri::command]
+pub fn split_series_at(
+    left_path: String,
+    right_path: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if left_path.is_empty() || right_path.is_empty() || left_path == right_path {
+        return Err("Invalid split boundary.".to_string());
+    }
+    let cfg = state.series.current_config();
+    let payload = {
+        let Ok(mut guard) = state.series.active.lock() else {
+            return Ok(());
+        };
+        let Some(sess) = guard.as_mut() else {
+            return Ok(());
+        };
+        sess.forced_merges
+            .remove(&(left_path.clone(), right_path.clone()));
+        sess.forced_merges
+            .remove(&(right_path.clone(), left_path.clone()));
+        sess.forced_splits.insert((left_path, right_path));
+        SeriesUpdatedEvent {
+            generation: sess.generation,
+            replace_all: true,
+            cluster_paths: Vec::new(),
+            series: build_all_session_dtos(sess, &cfg),
+            done: sess.completed,
+        }
+    };
+    let _ = app.emit("series-updated", payload);
+    Ok(())
+}
+
+/// Merges two adjacent shots or series ending at `left_path` and starting at `right_path` for the current session.
+#[tauri::command]
+pub fn merge_series_pair(
+    left_path: String,
+    right_path: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if left_path.is_empty() || right_path.is_empty() || left_path == right_path {
+        return Err("Invalid merge boundary.".to_string());
+    }
+    let cfg = state.series.current_config();
+    let payload = {
+        let Ok(mut guard) = state.series.active.lock() else {
+            return Ok(());
+        };
+        let Some(sess) = guard.as_mut() else {
+            return Ok(());
+        };
+        sess.forced_splits
+            .remove(&(left_path.clone(), right_path.clone()));
+        sess.forced_splits
+            .remove(&(right_path.clone(), left_path.clone()));
+        sess.forced_merges.insert((left_path, right_path));
+        SeriesUpdatedEvent {
+            generation: sess.generation,
+            replace_all: true,
+            cluster_paths: Vec::new(),
+            series: build_all_session_dtos(sess, &cfg),
+            done: sess.completed,
+        }
+    };
+    let _ = app.emit("series-updated", payload);
     Ok(())
 }

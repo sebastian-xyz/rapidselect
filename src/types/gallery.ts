@@ -44,6 +44,13 @@ export interface SidecarSummary {
 export type ShootingProfile = "general" | "landscape" | "portrait" | "street";
 export type FilmstripStackMode = "collapsed" | "expanded";
 export type SeriesKind = "similar" | "hdr" | "focusStack" | "panorama";
+export type SeriesFilter =
+  | "all"
+  | "anySeries"
+  | "hdr"
+  | "focusStack"
+  | "panorama"
+  | "unpickedSeries";
 
 export interface SeriesWeights {
   visual: number;
@@ -95,6 +102,9 @@ export interface SeriesDto {
   orphaned: boolean;
   nextBoundary: SeriesBoundary | null;
   evOffsets: Record<string, number>;
+  sharpestMember?: string | null;
+  sharpnessScores?: Record<string, number>;
+  memberShifts?: Record<string, [number, number]>;
 }
 
 export interface SeriesClustersEvent {

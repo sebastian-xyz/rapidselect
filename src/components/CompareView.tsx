@@ -4,8 +4,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns2,
+  Crosshair,
   Flag,
   LayoutGrid,
+  Sparkles,
   Star,
   ZoomIn,
   ZoomOut,
@@ -24,6 +26,7 @@ function CompareImage({
   alt,
   zoomed,
   pan,
+  alignPct,
   dragging,
   preferPreview,
 }: {
@@ -31,6 +34,7 @@ function CompareImage({
   alt: string;
   zoomed: boolean;
   pan: { x: number; y: number };
+  alignPct?: [number, number];
   dragging: boolean;
   preferPreview: boolean;
 }) {
@@ -42,6 +46,8 @@ function CompareImage({
   });
 
   const targetKind = preferPreview || zoomed ? "preview" : "thumb";
+  const ax = alignPct?.[0] ?? 0;
+  const ay = alignPct?.[1] ?? 0;
 
   return (
     <img
@@ -51,7 +57,7 @@ function CompareImage({
       style={
         zoomed
           ? {
-              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(2.4)`,
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(2.4) translate(${ax}%, ${ay}%)`,
               transition: dragging ? "none" : "transform 100ms ease-out",
             }
           : undefined
@@ -100,10 +106,29 @@ export function CompareView() {
 
   const canShowSeriesMode = activeSeries !== null && seriesShots.length >= 2;
   const [preferTwoPane, setPreferTwoPane] = useState(false);
+  const [autoAlign, setAutoAlign] = useState(true);
   const [page, setPage] = useState(0);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
+
+  const hasMemberShifts = useMemo(() => {
+    const shifts = activeSeries?.memberShifts;
+    if (!shifts) return false;
+    return Object.values(shifts).some(([dx, dy]) => Math.abs(dx) > 0.002 || Math.abs(dy) > 0.002);
+  }, [activeSeries]);
+
+  const refShift = useMemo<[number, number]>(() => {
+    if (!activeSeries?.memberShifts || !leftShot) return [0, 0];
+    return activeSeries.memberShifts[leftShot.primaryPath] ?? [0, 0];
+  }, [activeSeries, leftShot]);
+
+  const alignPctFor = (shot: Shot): [number, number] | undefined => {
+    if (!zoomed || !autoAlign || !activeSeries?.memberShifts) return undefined;
+    const shift = activeSeries.memberShifts[shot.primaryPath];
+    if (!shift) return undefined;
+    return [-(shift[0] - refShift[0]) * 100, -(shift[1] - refShift[1]) * 100];
+  };
 
   // Reset pagination when switching to another series
   useEffect(() => {
@@ -235,6 +260,15 @@ export function CompareView() {
               {label}
             </span>
             <span className="font-mono text-zinc-200 truncate">{shot.displayName}</span>
+            {activeSeries?.sharpestMember === shot.primaryPath && (
+              <span
+                title={t("seriesSharpestTooltip")}
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] font-medium shrink-0"
+              >
+                <Sparkles className="w-2.5 h-2.5" />
+                <span>{t("seriesSharpestBadge")}</span>
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -336,6 +370,7 @@ export function CompareView() {
             alt={shot.displayName}
             zoomed={zoomed}
             pan={pan}
+            alignPct={alignPctFor(shot)}
             dragging={dragging}
             preferPreview
           />
@@ -383,6 +418,24 @@ export function CompareView() {
                         {formatEvOffset(evVal)}
                       </span>
                     )}
+                    {activeSeries.sharpestMember === shot.primaryPath && (
+                      <span
+                        title={t("seriesSharpestTooltip")}
+                        className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-medium shrink-0"
+                      >
+                        <Sparkles className="w-2.5 h-2.5" />
+                        <span>{t("seriesSharpestBadge")}</span>
+                      </span>
+                    )}
+                    {activeSeries.sharpestMember !== shot.primaryPath &&
+                      activeSeries.sharpnessScores?.[shot.primaryPath] !== undefined && (
+                        <span
+                          title={`${t("seriesSharpnessLabel")}: ${Math.round(activeSeries.sharpnessScores[shot.primaryPath] * 100)}%`}
+                          className="text-[10px] font-mono text-zinc-500 tabular-nums shrink-0"
+                        >
+                          {Math.round(activeSeries.sharpnessScores[shot.primaryPath] * 100)}%
+                        </span>
+                      )}
                   </div>
 
                   <div
@@ -450,6 +503,7 @@ export function CompareView() {
                     alt={shot.displayName}
                     zoomed={zoomed}
                     pan={pan}
+                    alignPct={alignPctFor(shot)}
                     dragging={dragging}
                     preferPreview={pageShots.length <= 4}
                   />
@@ -465,17 +519,35 @@ export function CompareView() {
         </div>
       )}
 
-      <button
-        onClick={() => {
-          setPan({ x: 0, y: 0 });
-          setZoomed(!zoomed);
-        }}
-        title={t("compareSyncZoomTitle")}
-        className="absolute bottom-3 right-3 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#16161b]/90 border border-zinc-700 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer shadow-xl"
-      >
-        {zoomed ? <ZoomOut className="w-3.5 h-3.5" /> : <ZoomIn className="w-3.5 h-3.5" />}
-        <span>{zoomed ? t("compareFit") : t("compareSyncZoom")}</span>
-      </button>
+      <div className="absolute bottom-3 right-3 flex items-center gap-1.5">
+        {hasMemberShifts && (
+          <button
+            type="button"
+            onClick={() => setAutoAlign((v) => !v)}
+            title={t("seriesAutoAlignTitle")}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer shadow-xl transition-colors ${
+              autoAlign
+                ? "bg-teal-500/20 border-teal-500/50 text-teal-200 hover:bg-teal-500/30"
+                : "bg-[#16161b]/90 border-zinc-700 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800"
+            }`}
+          >
+            <Crosshair className="w-3.5 h-3.5" />
+            <span>{t("seriesAutoAlignLabel")}</span>
+          </button>
+        )}
+
+        <button
+          onClick={() => {
+            setPan({ x: 0, y: 0 });
+            setZoomed(!zoomed);
+          }}
+          title={t("compareSyncZoomTitle")}
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#16161b]/90 border border-zinc-700 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer shadow-xl"
+        >
+          {zoomed ? <ZoomOut className="w-3.5 h-3.5" /> : <ZoomIn className="w-3.5 h-3.5" />}
+          <span>{zoomed ? t("compareFit") : t("compareSyncZoom")}</span>
+        </button>
+      </div>
     </div>
   );
 }

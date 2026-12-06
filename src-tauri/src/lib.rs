@@ -887,6 +887,8 @@ pub fn run() {
             series_commands::confirm_series,
             series_commands::dissolve_series,
             series_commands::refresh_confirmed_series,
+            series_commands::split_series_at,
+            series_commands::merge_series_pair,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RapidSelect");

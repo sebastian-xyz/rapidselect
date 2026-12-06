@@ -73,6 +73,8 @@ export interface SeriesStoreState {
   dismissSuggestion: (seriesId: string) => void;
   confirmSeries: (kind: SeriesKind, paths: string[]) => Promise<string | null>;
   dissolveSeries: (tag: string) => Promise<void>;
+  splitSeriesAt: (leftPath: string, rightPath: string) => Promise<boolean>;
+  mergeSeriesPair: (leftPath: string, rightPath: string) => Promise<boolean>;
   refreshConfirmed: () => Promise<void>;
   setPendingSetReject: (req: PendingSetReject | null) => void;
 }
@@ -94,12 +96,18 @@ function indexSeriesList(byId: Record<string, SeriesDto>): Record<string, PathSe
   return byPath;
 }
 
-/** Picks the best representative cover shot for a collapsed stack card: picked -> highest stars -> first. */
-export function pickSeriesCoverShot(shots: Shot[]): Shot {
+/**
+ * Picks the best representative cover shot for a collapsed stack card:
+ * picked -> highest stars -> sharpest detected member -> first shot.
+ */
+export function pickSeriesCoverShot(shots: Shot[], series?: SeriesDto | null): Shot {
   let best = shots[0];
-  let bestScore = -1;
+  let bestScore = -1000;
+  const sharpestPath = series?.sharpestMember ?? null;
   for (const s of shots) {
-    const score = (s.flag === "pick" ? 100 : s.flag === "reject" ? -10 : 0) + s.rating;
+    const sharpestBonus = sharpestPath && s.primaryPath === sharpestPath ? 0.5 : 0;
+    const score =
+      (s.flag === "pick" ? 100 : s.flag === "reject" ? -10 : 0) + s.rating + sharpestBonus;
     if (score > bestScore) {
       bestScore = score;
       best = s;
@@ -177,7 +185,7 @@ export function buildFilmstripEntries(
         kind: "stack",
         series: resolved.series,
         shots: run,
-        cover: pickSeriesCoverShot(run),
+        cover: pickSeriesCoverShot(run, resolved.series),
         pickedCount,
         rejectedCount,
         openCount: run.length - pickedCount - rejectedCount,
@@ -235,7 +243,7 @@ export function findNextSeriesUnitShotId(
       j++;
     }
     const run = visible.slice(i, j);
-    units.push({ shots: run, cover: pickSeriesCoverShot(run) });
+    units.push({ shots: run, cover: pickSeriesCoverShot(run, res.series) });
     i = j;
   }
 
@@ -446,6 +454,24 @@ export const useSeriesStore = create<SeriesStoreState>((set, get) => ({
 
   dissolveSeries: async (tag) => {
     await invoke("dissolve_series", { tag });
+  },
+
+  splitSeriesAt: async (leftPath, rightPath) => {
+    try {
+      await invoke("split_series_at", { leftPath, rightPath });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  mergeSeriesPair: async (leftPath, rightPath) => {
+    try {
+      await invoke("merge_series_pair", { leftPath, rightPath });
+      return true;
+    } catch {
+      return false;
+    }
   },
 
   refreshConfirmed: async () => {

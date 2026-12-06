@@ -53,6 +53,72 @@ describe("galleryHelpers", () => {
     expect(filterShots(shots, "picked", 4, "green", true).map((s) => s.id)).toEqual(["s1"]);
   });
 
+  it("filters shots by series kind and unpicked series state", () => {
+    const shots: Shot[] = [
+      makeShot({ id: "h1", flag: "pick" }),
+      makeShot({ id: "h2" }),
+      makeShot({ id: "p1" }),
+      makeShot({ id: "p2" }),
+      makeShot({ id: "p3" }),
+      makeShot({ id: "solo" }),
+    ];
+    const hdr = {
+      id: "auto:hdr",
+      kind: "hdr" as const,
+      confidence: 0.95,
+      members: ["/photos/h1.ARW", "/photos/h2.ARW"],
+      outliers: [],
+      tooLong: false,
+      confirmed: false,
+      orphaned: false,
+      nextBoundary: null,
+      evOffsets: {},
+    };
+    const pano = {
+      id: "auto:pano",
+      kind: "panorama" as const,
+      confidence: 0.85,
+      members: ["/photos/p1.ARW", "/photos/p2.ARW", "/photos/p3.ARW"],
+      outliers: [],
+      tooLong: false,
+      confirmed: false,
+      orphaned: false,
+      nextBoundary: null,
+      evOffsets: {},
+    };
+    const ctx = {
+      byId: { [hdr.id]: hdr, [pano.id]: pano },
+      byPath: {
+        "/photos/h1.ARW": { seriesId: hdr.id, index: 0, isOutlier: false },
+        "/photos/h2.ARW": { seriesId: hdr.id, index: 1, isOutlier: false },
+        "/photos/p1.ARW": { seriesId: pano.id, index: 0, isOutlier: false },
+        "/photos/p2.ARW": { seriesId: pano.id, index: 1, isOutlier: false },
+        "/photos/p3.ARW": { seriesId: pano.id, index: 2, isOutlier: false },
+      },
+      dismissedIds: {},
+    };
+
+    expect(filterShots(shots, "all", 0, null, false, "anySeries", ctx).map((s) => s.id)).toEqual([
+      "h1",
+      "h2",
+      "p1",
+      "p2",
+      "p3",
+    ]);
+    expect(filterShots(shots, "all", 0, null, false, "hdr", ctx).map((s) => s.id)).toEqual([
+      "h1",
+      "h2",
+    ]);
+    expect(filterShots(shots, "all", 0, null, false, "panorama", ctx).map((s) => s.id)).toEqual([
+      "p1",
+      "p2",
+      "p3",
+    ]);
+    expect(
+      filterShots(shots, "all", 0, null, false, "unpickedSeries", ctx).map((s) => s.id),
+    ).toEqual(["p1", "p2", "p3"]);
+  });
+
   it("resolves sidecar target paths for local pairs and keeps Immich strictly on primary RAW", () => {
     const localPair = makeShot({
       id: "pair1",

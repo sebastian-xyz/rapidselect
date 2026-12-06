@@ -2,16 +2,25 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   isImmichPath,
   type RecentFolder,
+  type SeriesDto,
+  type SeriesFilter,
   type Shot,
   type StatusFilter,
   type UiTheme,
 } from "../types/gallery";
 import type { GalleryState } from "./types";
+import { resolveSeriesForShot, useSeriesStore, type PathSeriesRef } from "./useSeriesStore";
 
 export function applyDomTheme(theme: UiTheme | string) {
   if (typeof document !== "undefined") {
     document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
   }
+}
+
+export interface SeriesFilterContext {
+  byId: Record<string, SeriesDto>;
+  byPath: Record<string, PathSeriesRef>;
+  dismissedIds: Record<string, true>;
 }
 
 export function filterShots(
@@ -20,7 +29,25 @@ export function filterShots(
   minRating = 0,
   colorFilter: string | null = null,
   editedOnly = false,
+  seriesFilter: SeriesFilter = "all",
+  seriesCtx?: SeriesFilterContext,
 ): Shot[] {
+  let pickedSeriesIds: Set<string> | null = null;
+  if (seriesFilter === "unpickedSeries" && seriesCtx) {
+    pickedSeriesIds = new Set<string>();
+    for (const shot of shots) {
+      if (shot.flag === "pick") {
+        const hit = resolveSeriesForShot(
+          shot,
+          seriesCtx.byId,
+          seriesCtx.byPath,
+          seriesCtx.dismissedIds,
+        );
+        if (hit) pickedSeriesIds.add(hit.series.id);
+      }
+    }
+  }
+
   return shots.filter((s) => {
     if (statusFilter === "picked" && s.flag !== "pick") return false;
     if (statusFilter === "rejected" && s.flag !== "reject") return false;
@@ -28,18 +55,46 @@ export function filterShots(
     if (minRating > 0 && s.rating < minRating) return false;
     if (colorFilter && s.colorLabel !== colorFilter) return false;
     if (editedOnly && !s.hasEdits) return false;
+    if (seriesFilter !== "all" && seriesCtx) {
+      const hit = resolveSeriesForShot(
+        s,
+        seriesCtx.byId,
+        seriesCtx.byPath,
+        seriesCtx.dismissedIds,
+      );
+      if (!hit || hit.series.members.length < 2) return false;
+      if (seriesFilter === "hdr" && hit.series.kind !== "hdr") return false;
+      if (seriesFilter === "focusStack" && hit.series.kind !== "focusStack") return false;
+      if (seriesFilter === "panorama" && hit.series.kind !== "panorama") return false;
+      if (seriesFilter === "unpickedSeries" && pickedSeriesIds?.has(hit.series.id)) {
+        return false;
+      }
+    }
     return true;
   });
 }
 
-export function getVisibleFromState(s: {
-  shots: Shot[];
-  statusFilter: StatusFilter;
-  minRating: number;
-  colorFilter: string | null;
-  editedOnly: boolean;
-}): Shot[] {
-  return filterShots(s.shots, s.statusFilter, s.minRating, s.colorFilter, s.editedOnly);
+export function getVisibleFromState(
+  s: {
+    shots: Shot[];
+    statusFilter: StatusFilter;
+    minRating: number;
+    colorFilter: string | null;
+    editedOnly: boolean;
+    seriesFilter?: SeriesFilter;
+  },
+  seriesCtx?: SeriesFilterContext,
+): Shot[] {
+  const sf = s.seriesFilter ?? "all";
+  const ctx =
+    sf !== "all"
+      ? (seriesCtx ?? {
+          byId: useSeriesStore.getState().byId,
+          byPath: useSeriesStore.getState().byPath,
+          dismissedIds: useSeriesStore.getState().dismissedIds,
+        })
+      : undefined;
+  return filterShots(s.shots, s.statusFilter, s.minRating, s.colorFilter, s.editedOnly, sf, ctx);
 }
 
 export function targetPathsForShot(shot: Shot, syncJpg: boolean): string[] {

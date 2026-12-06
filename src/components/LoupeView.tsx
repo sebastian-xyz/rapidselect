@@ -8,7 +8,10 @@ import {
   Crosshair,
   Flag,
   Layers,
+  Link2,
+  Scissors,
   SlidersHorizontal,
+  Sparkles,
   SunMedium,
   X,
   ZoomIn,
@@ -44,6 +47,8 @@ export function LoupeView() {
   const confirmSeries = useSeriesStore((s) => s.confirmSeries);
   const dismissSuggestion = useSeriesStore((s) => s.dismissSuggestion);
   const dissolveSeries = useSeriesStore((s) => s.dissolveSeries);
+  const splitSeriesAt = useSeriesStore((s) => s.splitSeriesAt);
+  const mergeSeriesPair = useSeriesStore((s) => s.mergeSeriesPair);
 
   const visible = useVisibleShots();
   const activeIdx = visible.findIndex((s) => s.id === activeId);
@@ -419,6 +424,16 @@ export function LoupeView() {
                   </span>
                 )}
 
+                {series.sharpestMember === shot.primaryPath && (
+                  <span
+                    title={t("seriesSharpestTooltip")}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-emerald-500/25 text-emerald-200 text-[10px] font-medium"
+                  >
+                    <Sparkles className="w-2.5 h-2.5" />
+                    {t("seriesSharpestBadge")}
+                  </span>
+                )}
+
                 {series.confirmed && !series.orphaned && (
                   <span className="px-1.5 py-0.2 rounded bg-black/35 text-[10px]">
                     {t("seriesConfirmedBadge")}
@@ -476,6 +491,41 @@ export function LoupeView() {
                     <X className="w-3 h-3" />
                   </button>
                 )}
+
+                {!series.confirmed && ref.index > 0 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const prevPath = series.members[ref.index - 1];
+                      if (await splitSeriesAt(prevPath, shot.primaryPath)) {
+                        showToast(t("seriesSplitToast"));
+                      }
+                    }}
+                    title={t("seriesSplitBefore")}
+                    className="p-0.5 rounded hover:bg-black/30 text-current opacity-80 hover:opacity-100 cursor-pointer"
+                  >
+                    <Scissors className="w-3 h-3" />
+                  </button>
+                )}
+
+                {!series.confirmed &&
+                  ref.index === series.members.length - 1 &&
+                  activeIdx >= 0 &&
+                  activeIdx + 1 < visible.length && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const nextShot = visible[activeIdx + 1];
+                        if (nextShot && (await mergeSeriesPair(shot.primaryPath, nextShot.primaryPath))) {
+                          showToast(t("seriesMergedToast"));
+                        }
+                      }}
+                      title={t("seriesMergeNext")}
+                      className="p-0.5 rounded hover:bg-black/30 text-current opacity-80 hover:opacity-100 cursor-pointer"
+                    >
+                      <Link2 className="w-3 h-3" />
+                    </button>
+                  )}
 
                 {series.tooLong && (
                   <span title={t("seriesTooLongHint")} className="text-amber-300">

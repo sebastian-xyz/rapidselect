@@ -94,6 +94,10 @@ pub struct ImmichExifInfo {
     pub file_size_in_byte: Option<u64>,
     pub date_time_original: Option<String>,
     pub orientation: Option<String>,
+    #[serde(default)]
+    pub exposure_bias: Option<f64>,
+    #[serde(default)]
+    pub exposure_mode: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Debug, Clone)]

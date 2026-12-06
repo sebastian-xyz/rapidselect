@@ -55,7 +55,11 @@ pub fn classify_series(
         .iter()
         .map(|&i| items[i].feat.as_deref())
         .collect();
-    let max_shift = max_adjacent_shift(items, &series.members, cfg, dist_cache);
+    let shifts = adjacent_shifts(items, &series.members, cfg, dist_cache);
+    let max_shift = shifts
+        .iter()
+        .map(|&(dx, dy)| dx.abs().max(dy.abs()))
+        .fold(0.0f32, f32::max);
 
     if cfg.detect_hdr
         && let Some(conf) = hdr_score(&caps, &feats, max_shift, cfg)
@@ -69,22 +73,28 @@ pub fn classify_series(
         return (SeriesKind::FocusStack, conf);
     }
 
+    if cfg.detect_panorama
+        && let Some(conf) = panorama_score(&caps, &shifts)
+    {
+        return (SeriesKind::Panorama, conf);
+    }
+
     (SeriesKind::Similar, 1.0)
 }
 
-/// Computes the largest normalized translation shift (`max(|dx|, |dy|)`) across consecutive members.
-/// Uses cached pairwise distances when available (zero extra FFT cost).
-fn max_adjacent_shift(
+/// Computes normalized translation shifts `(dx, dy)` between consecutive members `(a -> b)`.
+/// Reuses cached pairwise distances when available (zero extra FFT cost).
+fn adjacent_shifts(
     items: &[SeriesItem],
     members: &[usize],
     cfg: &SeriesConfig,
     dist_cache: Option<&DistCache>,
-) -> f32 {
-    let mut worst = 0.0f32;
+) -> Vec<(f32, f32)> {
+    let mut shifts = Vec::with_capacity(members.len().saturating_sub(1));
     for w in members.windows(2) {
         let (a, b) = (w[0], w[1]);
         let key = (a.min(b), a.max(b));
-        let shift = if let Some(cached) = dist_cache.and_then(|dc| dc.pairs.get(&key)) {
+        let mut shift = if let Some(cached) = dist_cache.and_then(|dc| dc.pairs.get(&key)) {
             cached.shift
         } else if let (Some(fa), Some(fb)) = (items[a].feat.as_deref(), items[b].feat.as_deref()) {
             let exp_shift = items[a].cap.is_auto_bracket()
@@ -97,9 +107,12 @@ fn max_adjacent_shift(
         } else {
             (0.0, 0.0)
         };
-        worst = worst.max(shift.0.abs().max(shift.1.abs()));
+        if a > b {
+            shift = (-shift.0, -shift.1);
+        }
+        shifts.push(shift);
     }
-    worst
+    shifts
 }
 
 fn hdr_score(
@@ -258,6 +271,174 @@ fn focus_stack_score(
 
     (owners.len() >= cfg.stack_min_owners)
         .then(|| (owners.len() as f32 / caps.len() as f32).min(1.0))
+}
+
+/// Detects deliberate horizontal or vertical panorama sweeps (3+ frames with consistent lens
+/// settings, monotonic shift along one dominant axis, and low cross-axis wobble).
+fn panorama_score(caps: &[CaptureInfo], shifts: &[(f32, f32)]) -> Option<f32> {
+    if caps.len() < 3 || shifts.len() != caps.len() - 1 {
+        return None;
+    }
+
+    // Panoramas keep focal length and aperture constant across the sweep
+    if !caps.windows(2).all(|w| w[0].same_lens_settings(&w[1])) {
+        return None;
+    }
+
+    // Reject long pauses between frames (not a continuous pan sweep)
+    if caps.windows(2).any(|w| gap_s(&w[0], &w[1]) > 20.0) {
+        return None;
+    }
+
+    // Reject wide exposure swings (auto-exposure drift up to 1.5 EV across sky/shadow is OK)
+    let mut min_ev = 0.0f32;
+    let mut max_ev = 0.0f32;
+    for c in caps.iter().skip(1) {
+        if let Some(d) = c.relative_ev_diff(&caps[0]) {
+            min_ev = min_ev.min(d);
+            max_ev = max_ev.max(d);
+        }
+    }
+    if max_ev - min_ev > 1.5 {
+        return None;
+    }
+
+    let sum_dx: f32 = shifts.iter().map(|s| s.0).sum();
+    let sum_dy: f32 = shifts.iter().map(|s| s.1).sum();
+    let horizontal = sum_dx.abs() >= sum_dy.abs();
+    let total_main = if horizontal {
+        sum_dx.abs()
+    } else {
+        sum_dy.abs()
+    };
+    if total_main < 0.16 {
+        return None;
+    }
+
+    let dir = if horizontal {
+        sum_dx.signum()
+    } else {
+        sum_dy.signum()
+    };
+    let mut aligned_steps = 0usize;
+    let mut sum_abs_main = 0.0f32;
+    let mut sum_abs_cross = 0.0f32;
+
+    for &(dx, dy) in shifts {
+        let (main, cross) = if horizontal { (dx, dy) } else { (dy, dx) };
+        let directed = main * dir;
+        // Reject reversing sweeps (back-and-forth jitter is not a panorama)
+        if directed < -0.04 {
+            return None;
+        }
+        if directed >= 0.045 {
+            aligned_steps += 1;
+        }
+        sum_abs_main += main.abs();
+        sum_abs_cross += cross.abs();
+    }
+
+    let n_steps = shifts.len();
+    let required_steps = if n_steps <= 3 {
+        n_steps
+    } else {
+        (n_steps * 4).div_ceil(5) // >= 80% monotonic steps on longer panoramas
+    };
+    if aligned_steps < required_steps {
+        return None;
+    }
+    if sum_abs_main <= 1e-4 || sum_abs_cross > 0.45 * sum_abs_main {
+        return None;
+    }
+
+    Some((0.65 + (total_main.min(0.80) / 0.80) * 0.30).min(0.95))
+}
+
+/// Computes normalized relative sharpness scores in `[0, 1]` (sharpest = 1.0) and identifies the
+/// sharpest member when it stands out meaningfully (`>= 4%` above median) in a non-focus-stack series.
+///
+/// Uses the top-quartile (12 sharpest of 48) Laplacian tiles per frame so shallow depth-of-field
+/// bokeh backgrounds do not dilute the in-focus subject's sharpness.
+pub fn compute_sharpness_metrics(
+    items: &[SeriesItem],
+    member_indices: &[usize],
+    kind: SeriesKind,
+) -> (Option<String>, HashMap<String, f32>) {
+    if member_indices.len() < 2 {
+        return (None, HashMap::new());
+    }
+
+    let mut raw_scores: Vec<(usize, f32)> = Vec::with_capacity(member_indices.len());
+    for &idx in member_indices {
+        let Some(sharp) = items[idx].feat.as_deref().and_then(|f| f.sharp.as_ref()) else {
+            continue;
+        };
+        let mut sorted = *sharp;
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        let top_k = 12usize.min(sorted.len());
+        let mean_top = sorted[..top_k].iter().sum::<f32>() / (top_k as f32);
+        if mean_top.is_finite() {
+            raw_scores.push((idx, mean_top));
+        }
+    }
+
+    if raw_scores.len() < 2 {
+        return (None, HashMap::new());
+    }
+
+    let (best_idx, max_score) = raw_scores
+        .iter()
+        .copied()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    if max_score <= 1.0 {
+        return (None, HashMap::new());
+    }
+
+    let mut vals: Vec<f32> = raw_scores.iter().map(|&(_, v)| v).collect();
+    vals.sort_by(f32::total_cmp);
+    let median = vals[vals.len() / 2];
+
+    let mut scores = HashMap::with_capacity(raw_scores.len());
+    for (idx, v) in raw_scores {
+        let rel = ((v / max_score).clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
+        scores.insert(items[idx].primary_path.clone(), rel);
+    }
+
+    let sharpest = if kind != SeriesKind::FocusStack && max_score >= median * 1.04 {
+        Some(items[best_idx].primary_path.clone())
+    } else {
+        None
+    };
+
+    (sharpest, scores)
+}
+
+/// Computes cumulative normalized `(dx, dy)` translation shifts relative to `member_indices[0]`
+/// for auto-aligned zoomed comparison in the UI.
+pub fn compute_member_shifts(
+    items: &[SeriesItem],
+    member_indices: &[usize],
+    cfg: &SeriesConfig,
+    dist_cache: Option<&DistCache>,
+) -> HashMap<String, (f32, f32)> {
+    if member_indices.len() < 2 {
+        return HashMap::new();
+    }
+
+    let adj = adjacent_shifts(items, member_indices, cfg, dist_cache);
+    let mut map = HashMap::with_capacity(member_indices.len());
+    let mut acc_x = 0.0f32;
+    let mut acc_y = 0.0f32;
+    map.insert(items[member_indices[0]].primary_path.clone(), (0.0, 0.0));
+    for (&idx, &(dx, dy)) in member_indices.iter().skip(1).zip(adj.iter()) {
+        acc_x = (acc_x + dx).clamp(-0.35, 0.35);
+        acc_y = (acc_y + dy).clamp(-0.35, 0.35);
+        let clean_x = (acc_x * 1000.0).round() / 1000.0;
+        let clean_y = (acc_y * 1000.0).round() / 1000.0;
+        map.insert(items[idx].primary_path.clone(), (clean_x, clean_y));
+    }
+    map
 }
 
 /// Computes per-member EV offsets relative to the median exposure in the series (e.g. `-2.0`, `0.0`, `+2.0`).

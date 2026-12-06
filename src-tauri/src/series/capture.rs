@@ -581,6 +581,28 @@ pub fn read_local_capture_info(path: &Path) -> Option<CaptureInfo> {
     fields.into_capture_info()
 }
 
+/// Parses Immich EXIF `exposureMode` whether serialized as an EXIF numeric code (`0`/`1`/`2`)
+/// or a human-readable ExifTool label (`"Auto"`, `"Manual"`, `"Auto bracket"`).
+fn parse_immich_exposure_mode(v: &serde_json::Value) -> Option<u16> {
+    if let Some(n) = v.as_u64() {
+        return u16::try_from(n).ok();
+    }
+    let s = v.as_str()?.trim();
+    if let Ok(n) = s.parse::<u16>() {
+        return Some(n);
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("bracket") {
+        Some(EXIF_EXPOSURE_MODE_AUTO_BRACKET)
+    } else if lower.contains("manual") {
+        Some(1)
+    } else if lower.contains("auto") {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// Maps server-extracted Immich EXIF metadata directly into `CaptureInfo` (zero extra HTTP calls).
 pub fn capture_from_immich_asset(asset: &ImmichAsset) -> Option<CaptureInfo> {
     let exif = asset.exif_info.as_ref();
@@ -613,8 +635,13 @@ pub fn capture_from_immich_asset(asset: &ImmichAsset) -> Option<CaptureInfo> {
             .and_then(|e| e.focal_length)
             .map(|v| v as f32)
             .filter(|&v| v > 0.0 && v.is_finite()),
-        exposure_mode: None,
-        exposure_bias_ev: None,
+        exposure_mode: exif
+            .and_then(|e| e.exposure_mode.as_ref())
+            .and_then(parse_immich_exposure_mode),
+        exposure_bias_ev: exif
+            .and_then(|e| e.exposure_bias)
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite()),
     })
 }
 
@@ -802,5 +829,44 @@ mod tests {
             ..dark
         };
         assert!(!a.same_lens_settings(&zoomed));
+    }
+
+    #[test]
+    fn immich_exif_maps_exposure_mode_and_bias_into_capture_info() {
+        let asset = ImmichAsset {
+            id: "00000000-0000-4000-8000-000000000001".to_string(),
+            kind: "IMAGE".to_string(),
+            original_file_name: "DSC0001.ARW".to_string(),
+            file_modified_at: None,
+            file_created_at: Some("2026-11-30T10:20:30Z".to_string()),
+            created_at: None,
+            is_trashed: false,
+            owner_id: "owner".to_string(),
+            visibility: None,
+            exif_info: Some(crate::integration::immich::ImmichExifInfo {
+                make: Some("SONY".to_string()),
+                model: Some("ILCE-7M4".to_string()),
+                f_number: Some(8.0),
+                exposure_time: Some("1/125".to_string()),
+                iso: Some(100),
+                focal_length: Some(35.0),
+                date_time_original: Some("2026-11-30T10:20:30+00:00".to_string()),
+                exposure_bias: Some(-2.0),
+                exposure_mode: Some(serde_json::json!("Auto bracket")),
+                ..Default::default()
+            }),
+        };
+        let cap = capture_from_immich_asset(&asset).expect("immich capture parsed");
+        assert!(cap.is_auto_bracket());
+        assert_eq!(cap.exposure_mode, Some(EXIF_EXPOSURE_MODE_AUTO_BRACKET));
+        assert_eq!(cap.exposure_bias_ev, Some(-2.0));
+
+        // Numeric EXIF exposure mode is also supported
+        assert_eq!(parse_immich_exposure_mode(&serde_json::json!(2)), Some(2));
+        assert_eq!(parse_immich_exposure_mode(&serde_json::json!("1")), Some(1));
+        assert_eq!(
+            parse_immich_exposure_mode(&serde_json::json!("Auto")),
+            Some(0)
+        );
     }
 }

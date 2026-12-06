@@ -71,12 +71,37 @@ describe("useSeriesStore & stack filmstrip projections", () => {
     vi.useRealTimers();
   });
 
-  it("picks stack cover shot by pick -> rating -> first", () => {
-    const s1 = makeShot("s1", { rating: 2 });
-    const s2 = makeShot("s2", { rating: 5 });
-    const s3 = makeShot("s3", { flag: "pick", rating: 1 });
-    expect(pickSeriesCoverShot([s1, s2]).id).toBe("s2");
-    expect(pickSeriesCoverShot([s1, s2, s3]).id).toBe("s3");
+  it("picks stack cover shot by pick -> rating -> sharpest -> first", () => {
+    const s1 = makeShot("s1");
+    const s2 = makeShot("s2");
+    const s3 = makeShot("s3", { rating: 2 });
+    const s4 = makeShot("s4", { flag: "pick", rating: 1 });
+    const ser = makeSeries({
+      id: "auto:sharp",
+      members: ["/shoot/s1.ARW", "/shoot/s2.ARW", "/shoot/s3.ARW", "/shoot/s4.ARW"],
+      sharpestMember: "/shoot/s2.ARW",
+    });
+    expect(pickSeriesCoverShot([s1, s2], ser).id).toBe("s2");
+    expect(pickSeriesCoverShot([s1, s2, s3], ser).id).toBe("s3");
+    expect(pickSeriesCoverShot([s1, s2, s3, s4], ser).id).toBe("s4");
+  });
+
+  it("invokes split_series_at and merge_series_pair IPC commands cleanly", async () => {
+    expect(await useSeriesStore.getState().splitSeriesAt("/shoot/a.ARW", "/shoot/b.ARW")).toBe(
+      true,
+    );
+    expect(mockedInvoke).toHaveBeenCalledWith("split_series_at", {
+      leftPath: "/shoot/a.ARW",
+      rightPath: "/shoot/b.ARW",
+    });
+
+    expect(await useSeriesStore.getState().mergeSeriesPair("/shoot/b.ARW", "/shoot/c.ARW")).toBe(
+      true,
+    );
+    expect(mockedInvoke).toHaveBeenCalledWith("merge_series_pair", {
+      leftPath: "/shoot/b.ARW",
+      rightPath: "/shoot/c.ARW",
+    });
   });
 
   it("collapses inactive stacks, auto-expands active stack, and respects sizeDesc/expanded", () => {

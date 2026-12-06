@@ -4,6 +4,7 @@ import {
   Layers,
   Loader2,
   RotateCcw,
+  Save,
   SlidersHorizontal,
 } from "lucide-react";
 import { useGalleryStore } from "../store/useGalleryStore";
@@ -93,6 +94,19 @@ export function SeriesMenu() {
     showToast(
       t(mode === "collapsed" ? "seriesStackModeCollapsedToast" : "seriesStackModeExpandedToast"),
     );
+  };
+
+  const handleSaveAsDefault = async () => {
+    await saveSettings({
+      shootingProfile: effectiveProfile,
+      seriesOverrides: effectiveOverrides,
+    });
+    clearSessionConfig({
+      ...settings,
+      shootingProfile: effectiveProfile,
+      seriesOverrides: effectiveOverrides,
+    });
+    showToast(t("seriesSavedAsDefaultToast"));
   };
 
   return (
@@ -234,19 +248,31 @@ export function SeriesMenu() {
                 </div>
               </div>
 
-              {/* Footer status */}
-              <div className="pt-2 border-t border-[var(--ui-border)] flex items-center justify-between text-[11px] text-[var(--ui-text-muted)]">
-                <span>
-                  {analyzing
-                    ? t("seriesAnalyzing")
-                    : seriesCount === 0
-                      ? t("seriesSummaryNone")
-                      : `${seriesCount} ${t(seriesCount === 1 ? "seriesSummarySingle" : "seriesSummaryPlural")}`}
-                </span>
-                {hasSessionChange && (
-                  <span className="text-[10px] text-teal-400/90">
-                    {t("seriesSessionOnlyHint")}
+              {/* Footer status + Save as default */}
+              <div className="pt-2 border-t border-[var(--ui-border)] space-y-2 text-[11px] text-[var(--ui-text-muted)]">
+                <div className="flex items-center justify-between gap-2">
+                  <span>
+                    {analyzing
+                      ? t("seriesAnalyzing")
+                      : seriesCount === 0
+                        ? t("seriesSummaryNone")
+                        : `${seriesCount} ${t(seriesCount === 1 ? "seriesSummarySingle" : "seriesSummaryPlural")}`}
                   </span>
+                  {hasSessionChange && (
+                    <span className="text-[10px] text-teal-400/90">
+                      {t("seriesSessionOnlyHint")}
+                    </span>
+                  )}
+                </div>
+                {hasSessionChange && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveAsDefault()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-teal-500/15 border border-teal-500/45 text-teal-300 hover:bg-teal-500/25 text-[11px] font-medium transition-colors cursor-pointer"
+                  >
+                    <Save className="w-3 h-3" />
+                    <span>{t("seriesSaveAsDefault")}</span>
+                  </button>
                 )}
               </div>
             </>

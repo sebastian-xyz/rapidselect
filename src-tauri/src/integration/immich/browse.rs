@@ -867,6 +867,7 @@ mod tests {
             file_size_in_byte: Some(38_000_000),
             date_time_original: Some("2026-11-15T14:22:10+01:00".to_string()),
             orientation: Some("1".to_string()),
+            ..Default::default()
         };
         let mapped = map_immich_exif(Some(&info));
         assert_eq!(mapped.camera.as_deref(), Some("SONY ILCE-7M4"));

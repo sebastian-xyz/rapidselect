@@ -20,8 +20,13 @@ use crate::preview::{PreviewCache, ProtocolKind};
 use crate::sidecar::{SidecarSummary, parse_series_tag};
 
 use capture::{fnv1a_64, format_series_tag_id};
-use classify::{SeriesKind, classify_series, compute_ev_offsets};
-use cluster::{MergeStep, SeriesBoundary, cluster_log, cut, next_boundary_for, time_clusters};
+use classify::{
+    SeriesKind, classify_series, compute_ev_offsets, compute_member_shifts,
+    compute_sharpness_metrics,
+};
+use cluster::{
+    MergeStep, RawSeries, SeriesBoundary, cluster_log, cut, next_boundary_for, time_clusters,
+};
 use config::{ConfigDiff, SeriesConfig};
 use distance::{DistCache, SeriesItem};
 use features::{FeatureCache, ImageFeatures, compute_local_features, features_from_encoded_bytes};
@@ -39,6 +44,9 @@ pub struct SeriesDto {
     pub orphaned: bool,
     pub next_boundary: Option<SeriesBoundary>,
     pub ev_offsets: HashMap<String, f32>,
+    pub sharpest_member: Option<String>,
+    pub sharpness_scores: HashMap<String, f32>,
+    pub member_shifts: HashMap<String, (f32, f32)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +75,10 @@ pub(crate) struct ActiveSeriesSession {
     pub logs: HashMap<usize, Vec<MergeStep>>,
     /// Weight-independent pairwise caches per cluster index (reused on config changes).
     pub dist_caches: HashMap<usize, DistCache>,
+    /// Session-local manual split boundaries `(left_primary_path, right_primary_path)`.
+    pub forced_splits: HashSet<(String, String)>,
+    /// Session-local manual merge boundaries `(left_primary_path, right_primary_path)`.
+    pub forced_merges: HashSet<(String, String)>,
     pub completed: bool,
 }
 
@@ -534,6 +546,8 @@ pub(crate) fn build_confirmed_dtos(items: &[SeriesItem], cfg: &SeriesConfig) -> 
         } else {
             HashMap::new()
         };
+        let (sharpest_member, sharpness_scores) = compute_sharpness_metrics(items, &indices, kind);
+        let member_shifts = compute_member_shifts(items, &indices, cfg, None);
         let orphaned = members.len() < 2;
         out.push(SeriesDto {
             id: tag,
@@ -546,9 +560,60 @@ pub(crate) fn build_confirmed_dtos(items: &[SeriesItem], cfg: &SeriesConfig) -> 
             orphaned,
             next_boundary: None,
             ev_offsets,
+            sharpest_member,
+            sharpness_scores,
+            member_shifts,
         });
     }
     out
+}
+
+fn build_auto_dto_from_raw(
+    items: &[SeriesItem],
+    filtered_raw: &RawSeries,
+    dist_cache: Option<&DistCache>,
+    next_boundary: Option<SeriesBoundary>,
+    cfg: &SeriesConfig,
+) -> SeriesDto {
+    let (kind, confidence) = classify_series(items, filtered_raw, cfg, dist_cache);
+    let first_item = &items[filtered_raw.members[0]];
+    let path_tag = (fnv1a_64(first_item.primary_path.as_bytes()) & 0xffff) as u16;
+    let id = format!(
+        "auto:{}-{path_tag:04x}",
+        format_series_tag_id(first_item.cap.t_ms, first_item.cap.body_hash)
+    );
+    let ev_offsets = if kind == SeriesKind::Hdr {
+        compute_ev_offsets(items, &filtered_raw.members)
+    } else {
+        HashMap::new()
+    };
+    let (sharpest_member, sharpness_scores) =
+        compute_sharpness_metrics(items, &filtered_raw.members, kind);
+    let member_shifts = compute_member_shifts(items, &filtered_raw.members, cfg, dist_cache);
+
+    SeriesDto {
+        id,
+        kind,
+        confidence,
+        too_long: filtered_raw.members.len() > cfg.max_series_len,
+        members: filtered_raw
+            .members
+            .iter()
+            .map(|&i| items[i].primary_path.clone())
+            .collect(),
+        outliers: filtered_raw
+            .outliers
+            .iter()
+            .map(|&i| items[i].primary_path.clone())
+            .collect(),
+        confirmed: false,
+        orphaned: false,
+        next_boundary,
+        ev_offsets,
+        sharpest_member,
+        sharpness_scores,
+        member_shifts,
+    }
 }
 
 /// Builds DTOs for a single completed time cluster, excluding members already claimed by
@@ -589,8 +654,8 @@ pub(crate) fn build_cluster_dtos(
         if unconfirmed_members.len() < 2 {
             continue;
         }
-        let filtered_raw = cluster::RawSeries {
-            members: unconfirmed_members.clone(),
+        let filtered_raw = RawSeries {
+            members: unconfirmed_members,
             outliers: raw
                 .outliers
                 .iter()
@@ -598,44 +663,105 @@ pub(crate) fn build_cluster_dtos(
                 .filter(|&i| !locked_paths.contains(items[i].primary_path.as_str()))
                 .collect(),
         };
-
-        let (kind, confidence) = classify_series(items, &filtered_raw, cfg, dist_cache);
-        let first_item = &items[filtered_raw.members[0]];
-        let path_tag = (fnv1a_64(first_item.primary_path.as_bytes()) & 0xffff) as u16;
-        let id = format!(
-            "auto:{}-{path_tag:04x}",
-            format_series_tag_id(first_item.cap.t_ms, first_item.cap.body_hash)
-        );
-        let ev_offsets = if kind == SeriesKind::Hdr {
-            compute_ev_offsets(items, &filtered_raw.members)
-        } else {
-            HashMap::new()
-        };
         let next_boundary = next_boundary_for(items, log, &raw_list, idx, next_cluster_first);
-
-        dtos.push(SeriesDto {
-            id,
-            kind,
-            confidence,
-            too_long: filtered_raw.members.len() > cfg.max_series_len,
-            members: filtered_raw
-                .members
-                .iter()
-                .map(|&i| items[i].primary_path.clone())
-                .collect(),
-            outliers: filtered_raw
-                .outliers
-                .iter()
-                .map(|&i| items[i].primary_path.clone())
-                .collect(),
-            confirmed: false,
-            orphaned: false,
+        dtos.push(build_auto_dto_from_raw(
+            items,
+            &filtered_raw,
+            dist_cache,
             next_boundary,
-            ev_offsets,
-        });
+            cfg,
+        ));
     }
 
     dtos
+}
+
+/// Applies session-local manual splits and merges across ordered unconfirmed series groups.
+fn apply_manual_overrides(
+    items: &[SeriesItem],
+    groups: Vec<(RawSeries, Option<usize>, Option<SeriesBoundary>)>,
+    forced_splits: &HashSet<(String, String)>,
+    forced_merges: &HashSet<(String, String)>,
+) -> Vec<(RawSeries, Option<usize>, Option<SeriesBoundary>)> {
+    // 1. Apply forced splits inside any existing multi-member group
+    let mut after_splits: Vec<(RawSeries, Option<usize>, Option<SeriesBoundary>)> =
+        Vec::with_capacity(groups.len());
+    for (raw, ci, boundary) in groups {
+        if raw.members.len() < 2 || forced_splits.is_empty() {
+            after_splits.push((raw, ci, boundary));
+            continue;
+        }
+        let mut cut_points = Vec::new();
+        for k in 0..raw.members.len() - 1 {
+            let lp = &items[raw.members[k]].primary_path;
+            let rp = &items[raw.members[k + 1]].primary_path;
+            if forced_splits.contains(&(lp.clone(), rp.clone())) {
+                cut_points.push(k + 1);
+            }
+        }
+        if cut_points.is_empty() {
+            after_splits.push((raw, ci, boundary));
+            continue;
+        }
+        let mut start = 0usize;
+        cut_points.push(raw.members.len());
+        let parts_len = cut_points.len();
+        for (p_idx, end) in cut_points.into_iter().enumerate() {
+            let sub_members = raw.members[start..end].to_vec();
+            let lo = sub_members[0];
+            let hi = *sub_members.last().unwrap();
+            let sub_outliers = raw
+                .outliers
+                .iter()
+                .copied()
+                .filter(|&o| o > lo && o < hi)
+                .collect();
+            let sub_boundary = if p_idx + 1 == parts_len {
+                boundary.clone()
+            } else {
+                Some(SeriesBoundary::Distance { height: 1.0 })
+            };
+            after_splits.push((
+                RawSeries {
+                    members: sub_members,
+                    outliers: sub_outliers,
+                },
+                ci,
+                sub_boundary,
+            ));
+            start = end;
+        }
+    }
+
+    if forced_merges.is_empty() || after_splits.len() < 2 {
+        return after_splits;
+    }
+
+    // 2. Apply forced merges across adjacent groups
+    let mut merged: Vec<(RawSeries, Option<usize>, Option<SeriesBoundary>)> =
+        Vec::with_capacity(after_splits.len());
+    for (raw, ci, boundary) in after_splits {
+        let should_merge = if let Some((prev_raw, _, _)) = merged.last() {
+            let left_p = &items[*prev_raw.members.last().unwrap()].primary_path;
+            let right_p = &items[raw.members[0]].primary_path;
+            forced_merges.contains(&(left_p.clone(), right_p.clone()))
+                || forced_merges.contains(&(right_p.clone(), left_p.clone()))
+        } else {
+            false
+        };
+        if should_merge {
+            let (prev_raw, prev_ci, prev_boundary) = merged.last_mut().unwrap();
+            prev_raw.members.extend(raw.members);
+            prev_raw.outliers.extend(raw.outliers);
+            if *prev_ci != ci {
+                *prev_ci = None;
+            }
+            *prev_boundary = boundary;
+        } else {
+            merged.push((raw, ci, boundary));
+        }
+    }
+    merged
 }
 
 pub(crate) fn build_all_session_dtos(
@@ -643,17 +769,95 @@ pub(crate) fn build_all_session_dtos(
     cfg: &SeriesConfig,
 ) -> Vec<SeriesDto> {
     let mut out = build_confirmed_dtos(&session.items, cfg);
-    for (ci, _) in session.clusters.iter().enumerate() {
-        if let Some(log) = session.logs.get(&ci) {
-            out.extend(build_cluster_dtos(
-                &session.items,
-                &session.clusters,
-                ci,
-                log,
-                session.dist_caches.get(&ci),
-                cfg,
-            ));
+
+    if session.forced_splits.is_empty() && session.forced_merges.is_empty() {
+        for (ci, _) in session.clusters.iter().enumerate() {
+            if let Some(log) = session.logs.get(&ci) {
+                out.extend(build_cluster_dtos(
+                    &session.items,
+                    &session.clusters,
+                    ci,
+                    log,
+                    session.dist_caches.get(&ci),
+                    cfg,
+                ));
+            }
         }
+        return out;
+    }
+
+    // Collect ordered unconfirmed groups (including singletons so users can merge any two shots)
+    let locked_paths: HashSet<&str> = session
+        .items
+        .iter()
+        .filter(|it| {
+            it.confirmed_tags
+                .iter()
+                .any(|t| matches!(parse_series_tag(t).map(|(k, _)| k), Some("hdr" | "stack")))
+        })
+        .map(|it| it.primary_path.as_str())
+        .collect();
+
+    let mut ordered_groups: Vec<(RawSeries, Option<usize>, Option<SeriesBoundary>)> = Vec::new();
+    for (ci, range) in session.clusters.iter().enumerate() {
+        let next_cluster_first = session.clusters.get(ci + 1).map(|r| r.start);
+        if let Some(log) = session.logs.get(&ci) {
+            let raw_list = cut(range.clone(), log, cfg.cut);
+            for (idx, raw) in raw_list.iter().enumerate() {
+                let members: Vec<usize> = raw
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|&i| !locked_paths.contains(session.items[i].primary_path.as_str()))
+                    .collect();
+                if members.is_empty() {
+                    continue;
+                }
+                let outliers = raw
+                    .outliers
+                    .iter()
+                    .copied()
+                    .filter(|&i| !locked_paths.contains(session.items[i].primary_path.as_str()))
+                    .collect();
+                let boundary =
+                    next_boundary_for(&session.items, log, &raw_list, idx, next_cluster_first);
+                ordered_groups.push((RawSeries { members, outliers }, Some(ci), boundary));
+            }
+        } else {
+            for idx in range.clone() {
+                if !locked_paths.contains(session.items[idx].primary_path.as_str()) {
+                    ordered_groups.push((
+                        RawSeries {
+                            members: vec![idx],
+                            outliers: Vec::new(),
+                        },
+                        Some(ci),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
+    let adjusted = apply_manual_overrides(
+        &session.items,
+        ordered_groups,
+        &session.forced_splits,
+        &session.forced_merges,
+    );
+
+    for (raw, ci, boundary) in adjusted {
+        if raw.members.len() < 2 {
+            continue;
+        }
+        let dist_cache = ci.and_then(|c| session.dist_caches.get(&c));
+        out.push(build_auto_dto_from_raw(
+            &session.items,
+            &raw,
+            dist_cache,
+            boundary,
+            cfg,
+        ));
     }
     out
 }
@@ -1433,6 +1637,8 @@ mod tests {
             clusters: vec![0..1, 1..2],
             logs: HashMap::new(),
             dist_caches: HashMap::new(),
+            forced_splits: HashSet::new(),
+            forced_merges: HashSet::new(),
             completed: true,
         };
         let cache = Mutex::new(FeatureCache::new());
@@ -1467,6 +1673,8 @@ mod tests {
             clusters: vec![0..1, 1..2],
             logs: HashMap::new(),
             dist_caches: HashMap::new(),
+            forced_splits: HashSet::new(),
+            forced_merges: HashSet::new(),
             completed: true,
         };
         let missing_cached =
@@ -1857,6 +2065,225 @@ mod tests {
             kind,
             SeriesKind::Similar,
             "contradictory luminance without EXIF AutoBracket must NOT classify as HDR"
+        );
+    }
+
+    #[test]
+    fn panorama_classifier_detects_monotonic_sweep_and_rejects_jitter() {
+        let s = 128;
+        let sc = make_scene(111, s);
+        // 4-frame horizontal panorama: 8 px shift per step (~12.5% per frame, 37.5% total sweep)
+        let pano_items: Vec<SeriesItem> = (0..4)
+            .map(|k| {
+                make_item(
+                    &format!("pano{k}"),
+                    1,
+                    k as i64 * 1200,
+                    Some(1.0 / 250.0),
+                    Some(8.0),
+                    Some(35.0),
+                    Some(crop_thumb(&sc, s, 8 + k * 8, 24, 1.0, 1.0)),
+                )
+            })
+            .collect();
+        let raw = RawSeries {
+            members: vec![0, 1, 2, 3],
+            outliers: Vec::new(),
+        };
+        let cfg = SeriesConfig::preset(ShootingProfile::Landscape);
+        let (kind, conf) = classify_series(&pano_items, &raw, &cfg, None);
+        assert_eq!(kind, SeriesKind::Panorama);
+        assert!(conf >= 0.70, "panorama confidence should be solid: {conf}");
+
+        // Cumulative shifts should monotonically track (-8/64 = -0.125 per step)
+        let shifts = compute_member_shifts(&pano_items, &raw.members, &cfg, None);
+        assert_eq!(shifts["/shoot/pano0.ARW"], (0.0, 0.0));
+        assert!((shifts["/shoot/pano1.ARW"].0 + 0.125).abs() < 0.02);
+        assert!((shifts["/shoot/pano2.ARW"].0 + 0.250).abs() < 0.03);
+
+        // Back-and-forth jitter of the same magnitude must NOT classify as Panorama
+        let jitter_offsets = [16usize, 24, 16, 24];
+        let jitter_items: Vec<SeriesItem> = jitter_offsets
+            .iter()
+            .enumerate()
+            .map(|(k, &ox)| {
+                make_item(
+                    &format!("jit{k}"),
+                    1,
+                    k as i64 * 600,
+                    Some(1.0 / 250.0),
+                    Some(8.0),
+                    Some(35.0),
+                    Some(crop_thumb(&sc, s, ox, 24, 1.0, 1.0)),
+                )
+            })
+            .collect();
+        let (j_kind, _) = classify_series(&jitter_items, &raw, &cfg, None);
+        assert_eq!(j_kind, SeriesKind::Similar);
+    }
+
+    #[test]
+    fn sharpness_metrics_identify_sharpest_member_by_subject_tiles() {
+        let make_sharp_item = |name: &str, t_ms: i64, subject_var: f32| {
+            let mut it = make_item(name, 1, t_ms, Some(0.01), Some(2.8), Some(85.0), None);
+            // Simulate shallow-DoF portrait: 36 bokeh tiles (var 5.0) + 12 subject tiles (subject_var)
+            let mut sharp = [5.0f32; 48];
+            for slot in sharp.iter_mut().take(12) {
+                *slot = subject_var;
+            }
+            it.feat = Some(Arc::new(ImageFeatures {
+                source: FeatureSource::Preview,
+                thumb: Box::new([128u8; THUMB_PIXELS]),
+                portrait: true,
+                hist: [0f32; 64],
+                mean_luma: 128.0,
+                sharp: Some(sharp),
+            }));
+            it
+        };
+        let items = vec![
+            make_sharp_item("p1", 0, 120.0),
+            make_sharp_item("p2", 300, 310.0),
+            make_sharp_item("p3", 600, 180.0),
+        ];
+        let (best, scores) = compute_sharpness_metrics(&items, &[0, 1, 2], SeriesKind::Similar);
+        assert_eq!(best.as_deref(), Some("/shoot/p2.ARW"));
+        assert_eq!(scores["/shoot/p2.ARW"], 1.0);
+        assert!(scores["/shoot/p1.ARW"] < 0.5);
+
+        // Focus stacks intentionally omit a single "sharpest" winner
+        let (stack_best, _) = compute_sharpness_metrics(&items, &[0, 1, 2], SeriesKind::FocusStack);
+        assert_eq!(stack_best, None);
+    }
+
+    #[test]
+    fn portrait_center_weighting_prioritizes_centered_subject_over_changed_background() {
+        let s = 96;
+        let subj = make_scene(201, s);
+        let bg_a = make_scene(202, s);
+        let bg_b = make_scene(203, s);
+
+        let compose = |bg: &[f32]| -> Box<[u8; THUMB_PIXELS]> {
+            let mut out = Box::new([0u8; THUMB_PIXELS]);
+            for y in 0..THUMB_DIM {
+                for x in 0..THUMB_DIM {
+                    let in_center = (16..48).contains(&x) && (16..48).contains(&y);
+                    let src = if in_center { &subj } else { bg };
+                    let v = src[(y + 10) * s + (x + 10)] * 210.0 + 20.0;
+                    out[y * THUMB_DIM + x] = v.clamp(0.0, 255.0) as u8;
+                }
+            }
+            out
+        };
+
+        let a = compose(&bg_a);
+        let b = compose(&bg_b);
+        let uniform = distance::visual_distance_weighted(&a, &b, false, 0.25, None, None, false);
+        let centered = distance::visual_distance_weighted(&a, &b, false, 0.25, None, None, true);
+        assert!(
+            centered.dist + 0.05 < uniform.dist,
+            "portrait center-weighting should score same centered subject closer than uniform: centered={centered:?} vs uniform={uniform:?}"
+        );
+    }
+
+    #[test]
+    fn manual_split_and_merge_overrides_adjust_session_dtos_cleanly() {
+        let s = 96;
+        let sc_a = make_scene(301, s);
+        let sc_b = make_scene(302, s);
+        let mut items = vec![
+            make_item(
+                "s1",
+                1,
+                0,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc_a, s, 10, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "s2",
+                1,
+                300,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc_a, s, 10, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "s3",
+                1,
+                600,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc_a, s, 10, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "s4",
+                1,
+                900,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc_a, s, 10, 10, 1.0, 1.0)),
+            ),
+            // Separate scene after a time gap -> separate cluster
+            make_item(
+                "t1",
+                1,
+                60_000,
+                Some(0.01),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc_b, s, 10, 10, 1.0, 1.0)),
+            ),
+        ];
+        let cfg = SeriesConfig::default();
+        let clusters = time_clusters(&mut items, &cfg);
+        assert_eq!(clusters, vec![0..4, 4..5]);
+
+        let mut cache = DistCache::default();
+        let log0 = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
+        let mut logs = HashMap::new();
+        logs.insert(0, log0);
+        let mut dist_caches = HashMap::new();
+        dist_caches.insert(0, cache);
+
+        let mut session = ActiveSeriesSession {
+            generation: 1,
+            items,
+            clusters,
+            logs,
+            dist_caches,
+            forced_splits: HashSet::new(),
+            forced_merges: HashSet::new(),
+            completed: true,
+        };
+
+        // Initially [s1, s2, s3, s4] is 1 series; t1 is a singleton
+        let base = build_all_session_dtos(&session, &cfg);
+        assert_eq!(base.len(), 1);
+        assert_eq!(base[0].members.len(), 4);
+
+        // Split right between s2 and s3 -> two 2-shot series
+        session
+            .forced_splits
+            .insert(("/shoot/s2.ARW".to_string(), "/shoot/s3.ARW".to_string()));
+        let split = build_all_session_dtos(&session, &cfg);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].members, vec!["/shoot/s1.ARW", "/shoot/s2.ARW"]);
+        assert_eq!(split[1].members, vec!["/shoot/s3.ARW", "/shoot/s4.ARW"]);
+
+        // Merge s4 with cross-cluster singleton t1 -> [s3, s4, t1]
+        session
+            .forced_merges
+            .insert(("/shoot/s4.ARW".to_string(), "/shoot/t1.ARW".to_string()));
+        let merged = build_all_session_dtos(&session, &cfg);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[1].members,
+            vec!["/shoot/s3.ARW", "/shoot/s4.ARW", "/shoot/t1.ARW"]
         );
     }
 }

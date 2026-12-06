@@ -38,9 +38,17 @@ export function useVisibleShots(): Shot[] {
   const minRating = useGalleryStore((s) => s.minRating);
   const colorFilter = useGalleryStore((s) => s.colorFilter);
   const editedOnly = useGalleryStore((s) => s.editedOnly);
+  const seriesFilter = useGalleryStore((s) => s.seriesFilter);
+  const byId = useSeriesStore((s) => s.byId);
+  const byPath = useSeriesStore((s) => s.byPath);
+  const dismissedIds = useSeriesStore((s) => s.dismissedIds);
   return useMemo(
-    () => getVisibleFromState({ shots, statusFilter, minRating, colorFilter, editedOnly }),
-    [shots, statusFilter, minRating, colorFilter, editedOnly],
+    () =>
+      getVisibleFromState(
+        { shots, statusFilter, minRating, colorFilter, editedOnly, seriesFilter },
+        seriesFilter !== "all" ? { byId, byPath, dismissedIds } : undefined,
+      ),
+    [shots, statusFilter, minRating, colorFilter, editedOnly, seriesFilter, byId, byPath, dismissedIds],
   );
 }
 
@@ -57,7 +65,9 @@ export const useGalleryStore = create<GalleryState>((set, get) => {
   };
 
   const applyFilterPatch = (
-    patch: Partial<Pick<GalleryState, "statusFilter" | "minRating" | "colorFilter" | "editedOnly">>,
+    patch: Partial<
+      Pick<GalleryState, "statusFilter" | "minRating" | "colorFilter" | "editedOnly" | "seriesFilter">
+    >,
     prefetch = true,
   ) => {
     set({ ...patch, zoomed: false });
@@ -91,6 +101,7 @@ export const useGalleryStore = create<GalleryState>((set, get) => {
     minRating: 0,
     colorFilter: null,
     editedOnly: false,
+    seriesFilter: "all",
     layout: "loupe",
     zoomed: false,
     lightsOut: false,
@@ -473,9 +484,16 @@ export const useGalleryStore = create<GalleryState>((set, get) => {
     setMinRating: (minRating) => applyFilterPatch({ minRating }),
     setColorFilter: (colorFilter) => applyFilterPatch({ colorFilter }),
     setEditedOnly: (editedOnly) => applyFilterPatch({ editedOnly }),
+    setSeriesFilter: (seriesFilter) => applyFilterPatch({ seriesFilter }),
     resetAdvancedFilters: () =>
       applyFilterPatch(
-        { minRating: 0, colorFilter: null, editedOnly: false, statusFilter: "all" },
+        {
+          minRating: 0,
+          colorFilter: null,
+          editedOnly: false,
+          seriesFilter: "all",
+          statusFilter: "all",
+        },
         false,
       ),
 

@@ -226,6 +226,19 @@ export function GridView() {
                 <Layers className="w-3 h-3" />
                 {t("seriesMarkAsStack")}
               </button>
+              <button
+                onClick={async () => {
+                  const paths = visible
+                    .filter((s) => selectedIdSet.has(s.id))
+                    .map((s) => s.primaryPath);
+                  const tag = await confirmSeries("panorama", paths);
+                  if (tag) showToast(t("seriesConfirmedToast"));
+                }}
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/20 border border-sky-500/40 text-sky-300 hover:bg-sky-500/30 cursor-pointer"
+              >
+                <Layers className="w-3 h-3" />
+                {t("seriesMarkAsPanorama")}
+              </button>
             </div>
           )}
         </div>

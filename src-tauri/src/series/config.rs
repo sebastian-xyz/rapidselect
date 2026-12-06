@@ -125,7 +125,7 @@ impl SeriesConfig {
             max_series_len: 100,
             detect_hdr: true,
             detect_focus_stack: true,
-            detect_panorama: false,
+            detect_panorama: true,
             hdr_min_ev: 0.7,
             stack_min_owners: 3,
         };
@@ -140,7 +140,7 @@ impl SeriesConfig {
                     settings: 0.15,
                 },
                 cut: 0.30,
-                max_shift: 0.15,
+                max_shift: 0.25,
                 max_series_len: 300,
                 detect_panorama: true,
                 ..base
@@ -156,6 +156,7 @@ impl SeriesConfig {
                 max_series_len: 60,
                 detect_hdr: false,
                 detect_focus_stack: false,
+                detect_panorama: false,
                 ..base
             },
             Street => Self {
@@ -171,6 +172,7 @@ impl SeriesConfig {
                 max_series_len: 40,
                 detect_hdr: false,
                 detect_focus_stack: false,
+                detect_panorama: false,
                 ..base
             },
         }
@@ -208,7 +210,10 @@ impl SeriesConfig {
         if (self.max_gap_s - next.max_gap_s).abs() > 1e-4 {
             return ConfigDiff::RebuildTimeClusters;
         }
-        if (self.max_shift - next.max_shift).abs() > 1e-4 {
+        if (self.max_shift - next.max_shift).abs() > 1e-4
+            || (self.profile == ShootingProfile::Portrait)
+                != (next.profile == ShootingProfile::Portrait)
+        {
             return ConfigDiff::DropPairCache;
         }
         let weights_changed = (self.weights.visual - next.weights.visual).abs() > 1e-4
