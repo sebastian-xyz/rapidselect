@@ -1,6 +1,6 @@
 [package]
 name = "rapidselect"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fast folder-based image selector and culling companion for RapidRAW"
 authors = ["rapidselect contributors"]
 license = "AGPL-3.0-only"
