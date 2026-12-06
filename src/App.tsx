@@ -7,6 +7,7 @@ import { useGalleryStore } from "./store/useGalleryStore";
 import { useKeyboardNav } from "./hooks/useKeyboardNav";
 import { useT } from "./i18n";
 import {
+  parentDir,
   pathsEqual,
   type SeriesClustersEvent,
   type SeriesUpdatedEvent,
@@ -180,9 +181,13 @@ export default function App() {
   }, [openFolder]);
 
   const handleOpenFolder = useCallback(async () => {
+    const state = useGalleryStore.getState();
+    const lastFolder = state.folderPath ?? state.settings.recentFolders[0]?.path;
+    const defaultPath = parentDir(lastFolder);
     const selected = await open({
       directory: true,
       multiple: false,
+      defaultPath,
       title: t("openPhotoFolderDialog"),
     });
     if (typeof selected === "string") {

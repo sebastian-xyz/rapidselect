@@ -110,17 +110,17 @@ impl SeriesConfig {
         use ShootingProfile::*;
         let base = Self {
             profile,
-            max_gap_s: 10.0,
+            max_gap_s: 20.0,
             patience: 2,
             weights: SeriesWeights {
-                visual: 0.50,
-                color: 0.20,
-                time: 0.20,
+                visual: 0.62,
+                color: 0.16,
+                time: 0.12,
                 settings: 0.10,
             },
-            cut: 0.35,
+            cut: 0.34,
             max_shift: 0.25,
-            bridge_penalty: 0.05,
+            bridge_penalty: 0.08,
             linkage_sample: 4,
             max_series_len: 100,
             detect_hdr: true,
@@ -134,10 +134,10 @@ impl SeriesConfig {
             Landscape => Self {
                 max_gap_s: 60.0,
                 weights: SeriesWeights {
-                    visual: 0.60,
+                    visual: 0.68,
                     color: 0.10,
-                    time: 0.10,
-                    settings: 0.20,
+                    time: 0.07,
+                    settings: 0.15,
                 },
                 cut: 0.30,
                 max_shift: 0.15,
@@ -146,20 +146,26 @@ impl SeriesConfig {
                 ..base
             },
             Portrait => Self {
-                cut: 0.40,
+                weights: SeriesWeights {
+                    visual: 0.58,
+                    color: 0.18,
+                    time: 0.14,
+                    settings: 0.10,
+                },
+                cut: 0.38,
                 max_series_len: 60,
                 detect_hdr: false,
                 detect_focus_stack: false,
                 ..base
             },
             Street => Self {
-                max_gap_s: 5.0,
+                max_gap_s: 8.0,
                 patience: 3,
                 weights: SeriesWeights {
-                    visual: 0.45,
-                    color: 0.25,
-                    time: 0.25,
-                    settings: 0.05,
+                    visual: 0.55,
+                    color: 0.20,
+                    time: 0.18,
+                    settings: 0.07,
                 },
                 cut: 0.30,
                 max_series_len: 40,

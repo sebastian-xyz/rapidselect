@@ -1,7 +1,6 @@
 //! Compact visual feature extraction (64×64 grayscale thumbnail, RGB 4×4×4 histogram,
 //! mean luminance, and 8×6 Laplacian sharpness grid) with byte-bounded RAM LRU caching.
 
-use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage, RgbImage};
 use lru::LruCache;
 use std::num::NonZeroUsize;
@@ -76,16 +75,7 @@ pub fn extract_features_from_image(img: DynamicImage) -> ImageFeatures {
         None
     };
 
-    let small = image::imageops::resize(
-        &gray,
-        THUMB_DIM as u32,
-        THUMB_DIM as u32,
-        FilterType::Triangle,
-    );
-    let raw = small.into_raw();
-    let mut thumb = Box::new([0u8; THUMB_PIXELS]);
-    let copy_len = raw.len().min(THUMB_PIXELS);
-    thumb[..copy_len].copy_from_slice(&raw[..copy_len]);
+    let thumb = area_downscale_gray_64(&gray);
 
     ImageFeatures {
         source,
@@ -97,6 +87,42 @@ pub fn extract_features_from_image(img: DynamicImage) -> ImageFeatures {
     }
 }
 
+/// Exact box/area downscaling from `gray` into a 64×64 grid, avoiding the aliasing artifacts
+/// of direct multi-factor Triangle resampling on high-frequency textures (foliage, grass, brick).
+fn area_downscale_gray_64(gray: &GrayImage) -> Box<[u8; THUMB_PIXELS]> {
+    let w = gray.width() as usize;
+    let h = gray.height() as usize;
+    let raw = gray.as_raw();
+    let mut out = Box::new([0u8; THUMB_PIXELS]);
+    if w == 0 || h == 0 {
+        return out;
+    }
+
+    for oy in 0..THUMB_DIM {
+        let y0 = (oy * h) / THUMB_DIM;
+        let y1 = (((oy + 1) * h) / THUMB_DIM).max(y0 + 1).min(h);
+        for ox in 0..THUMB_DIM {
+            let x0 = (ox * w) / THUMB_DIM;
+            let x1 = (((ox + 1) * w) / THUMB_DIM).max(x0 + 1).min(w);
+            let mut sum = 0u64;
+            let mut cnt = 0u64;
+            for y in y0..y1 {
+                let row = y * w;
+                for &v in &raw[row + x0..row + x1] {
+                    sum += u64::from(v);
+                    cnt += 1;
+                }
+            }
+            out[oy * THUMB_DIM + ox] = (sum + cnt / 2).checked_div(cnt).unwrap_or(0).min(255) as u8;
+        }
+    }
+    out
+}
+
+/// Brightness-robust 64-bin color descriptor:
+/// - Bins `0..48` (weight 0.75): normalized opponent-color chromaticity `(R-G)/(R+G+B)` × `(2B-R-G)/(2(R+G+B))`
+///   in an 8×6 grid — stable under small cloud/AE exposure changes.
+/// - Bins `48..64` (weight 0.25): 16-bin soft-interpolated luminance histogram.
 fn rgb_histogram(rgb: &RgbImage) -> [f32; 64] {
     let mut hist = [0f32; 64];
     let raw = rgb.as_raw();
@@ -104,14 +130,45 @@ fn rgb_histogram(rgb: &RgbImage) -> [f32; 64] {
     if pixels == 0 {
         return hist;
     }
+
+    let mut chroma = [0f32; 48];
+    let mut luma = [0f32; 16];
+    let mut chroma_sum = 0.0f32;
+
     for px in raw.as_chunks::<3>().0 {
-        let idx =
-            ((px[0] >> 6) as usize) * 16 + ((px[1] >> 6) as usize) * 4 + ((px[2] >> 6) as usize);
-        hist[idx] += 1.0;
+        let r = f32::from(px[0]);
+        let g = f32::from(px[1]);
+        let b = f32::from(px[2]);
+        let s = r + g + b;
+
+        // Soft-binned luminance into 16 bins (prevents hard quantization cliffs)
+        let y = (0.299 * r + 0.587 * g + 0.114 * b) * (15.0 / 255.0);
+        let y_lo = (y.floor() as usize).min(15);
+        let y_hi = (y_lo + 1).min(15);
+        let frac = y - (y_lo as f32);
+        luma[y_lo] += 1.0 - frac;
+        luma[y_hi] += frac;
+
+        // Chromaticity is unreliable in near-black pixels (noise dominated)
+        let denom = s.max(24.0);
+        let o1 = ((r - g) / denom + 1.0) * 0.5; // [0, 1]
+        let o2 = ((2.0 * b - r - g) / (2.0 * denom) + 1.0) * 0.5; // [0, 1]
+        let b1 = ((o1 * 7.999).clamp(0.0, 7.0)) as usize;
+        let b2 = ((o2 * 5.999).clamp(0.0, 5.0)) as usize;
+        let w = (s / 48.0).clamp(0.15, 1.0);
+        chroma[b2 * 8 + b1] += w;
+        chroma_sum += w;
     }
-    let inv = 1.0 / (pixels as f32);
-    for v in &mut hist {
-        *v *= inv;
+
+    if chroma_sum > 0.0 {
+        let inv_c = 0.75 / chroma_sum;
+        for i in 0..48 {
+            hist[i] = chroma[i] * inv_c;
+        }
+    }
+    let inv_l = 0.25 / (pixels as f32);
+    for i in 0..16 {
+        hist[48 + i] = luma[i] * inv_l;
     }
     hist
 }

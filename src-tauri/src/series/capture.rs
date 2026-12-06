@@ -16,6 +16,9 @@ const CANON_CR3_META_UUID: [u8; 16] = [
 ];
 const CR3_HEADER_READ_BYTES: usize = 256 * 1024;
 
+/// EXIF `ExposureMode` value `2` indicates camera Auto Exposure Bracketing (AEB).
+pub const EXIF_EXPOSURE_MODE_AUTO_BRACKET: u16 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CaptureInfo {
     /// Original capture time (`DateTimeOriginal` + `SubSecTimeOriginal`) in Unix epoch ms.
@@ -26,9 +29,18 @@ pub struct CaptureInfo {
     pub f_number: Option<f32>,
     pub iso: Option<f32>,
     pub focal_mm: Option<f32>,
+    /// EXIF `ExposureMode` (`0xA402`: `0` = Auto, `1` = Manual, `2` = AutoBracket).
+    pub exposure_mode: Option<u16>,
+    /// EXIF `ExposureBiasValue` (`0x9204`) in EV stops (positive = brighter).
+    pub exposure_bias_ev: Option<f32>,
 }
 
 impl CaptureInfo {
+    /// True when the camera explicitly flagged Auto Exposure Bracketing (`ExposureMode == 2`).
+    pub fn is_auto_bracket(&self) -> bool {
+        self.exposure_mode == Some(EXIF_EXPOSURE_MODE_AUTO_BRACKET)
+    }
+
     /// Absolute EV at ISO 100 (`log2(N² / t) - log2(ISO / 100)`).
     /// Returns `None` for manual lenses (`f_number == 0`) or incomplete exposure metadata.
     pub fn ev100(&self) -> Option<f32> {
@@ -39,40 +51,67 @@ impl CaptureInfo {
         ev.is_finite().then_some(ev)
     }
 
-    /// Signed exposure difference `EV(self) - EV(other)`.
-    /// Falls back to shutter+ISO relative EV when aperture is absent (manual/adapted lenses).
+    /// Signed exposure difference `EV100(self) - EV100(other)` (negative means `self` is brighter).
+    /// Falls back to shutter+ISO relative EV when aperture is absent (manual/adapted lenses),
+    /// and to `ExposureBiasValue` difference when shutter/ISO are unavailable.
     pub fn relative_ev_diff(&self, other: &Self) -> Option<f32> {
         if let (Some(a), Some(b)) = (self.ev100(), other.ev100()) {
             return Some(a - b);
         }
-        let t_a = self.exposure_s.filter(|&v| v.is_finite() && v > 0.0)?;
-        let t_b = other.exposure_s.filter(|&v| v.is_finite() && v > 0.0)?;
-        let iso_a = self
-            .iso
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .unwrap_or(100.0);
-        let iso_b = other
-            .iso
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .unwrap_or(100.0);
-        let diff = (t_b / t_a).log2() - (iso_a / iso_b).log2();
-        diff.is_finite().then_some(diff)
+        if let (Some(t_a), Some(t_b)) = (
+            self.exposure_s.filter(|&v| v.is_finite() && v > 0.0),
+            other.exposure_s.filter(|&v| v.is_finite() && v > 0.0),
+        ) {
+            let iso_a = self
+                .iso
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(100.0);
+            let iso_b = other
+                .iso
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(100.0);
+            let diff = (t_b / t_a).log2() - (iso_a / iso_b).log2();
+            if diff.is_finite() {
+                return Some(diff);
+            }
+        }
+        if let (Some(ba), Some(bb)) = (
+            self.exposure_bias_ev.filter(|v| v.is_finite()),
+            other.exposure_bias_ev.filter(|v| v.is_finite()),
+        ) {
+            let diff = bb - ba;
+            if diff.is_finite() {
+                return Some(diff);
+            }
+        }
+        None
+    }
+
+    /// True if both shots share matching aperture and focal length within APEX/zoom-creep tolerances.
+    pub fn same_lens_settings(&self, other: &Self) -> bool {
+        let aperture_ok = match (self.f_number, other.f_number) {
+            (Some(a), Some(b)) => {
+                let tol = 0.15f32.max(a.max(b) * 0.03);
+                (a - b).abs() <= tol
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let focal_ok = match (self.focal_mm, other.focal_mm) {
+            (Some(a), Some(b)) => {
+                let tol = 1.0f32.max(a.max(b) * 0.02);
+                (a - b).abs() <= tol
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        aperture_ok && focal_ok
     }
 
     /// True if both shots share identical exposure, aperture, and focal length (Focus-Stack check).
     pub fn same_exposure_settings(&self, other: &Self) -> bool {
         let ev_ok = self.relative_ev_diff(other).is_some_and(|d| d.abs() < 0.12);
-        let aperture_ok = match (self.f_number, other.f_number) {
-            (Some(a), Some(b)) => (a - b).abs() < 0.05,
-            (None, None) => true,
-            _ => false,
-        };
-        let focal_ok = match (self.focal_mm, other.focal_mm) {
-            (Some(a), Some(b)) => (a - b).abs() < 0.5,
-            (None, None) => true,
-            _ => false,
-        };
-        ev_ok && aperture_ok && focal_ok
+        ev_ok && self.same_lens_settings(other)
     }
 }
 
@@ -263,6 +302,8 @@ struct RawExifFields {
     f_number: Option<f32>,
     iso: Option<f32>,
     focal_mm: Option<f32>,
+    exposure_mode: Option<u16>,
+    exposure_bias_ev: Option<f32>,
 }
 
 impl RawExifFields {
@@ -285,6 +326,17 @@ impl RawExifFields {
                 && let Some(r) = v.first()
                 && r.num > 0
                 && r.denom > 0
+            {
+                let val = r.num as f32 / r.denom as f32;
+                return val.is_finite().then_some(val);
+            }
+            None
+        };
+        let srat_tag = |tag: exif::Tag| -> Option<f32> {
+            let field = exif_data.get_field(tag, exif::In::PRIMARY)?;
+            if let exif::Value::SRational(ref v) = field.value
+                && let Some(r) = v.first()
+                && r.denom != 0
             {
                 let val = r.num as f32 / r.denom as f32;
                 return val.is_finite().then_some(val);
@@ -326,6 +378,15 @@ impl RawExifFields {
         if self.focal_mm.is_none() {
             self.focal_mm = rat_tag(exif::Tag::FocalLength);
         }
+        if self.exposure_mode.is_none() {
+            self.exposure_mode = exif_data
+                .get_field(exif::Tag::ExposureMode, exif::In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+                .and_then(|v| u16::try_from(v).ok());
+        }
+        if self.exposure_bias_ev.is_none() {
+            self.exposure_bias_ev = srat_tag(exif::Tag::ExposureBiasValue);
+        }
     }
 
     /// Canon CR3 `CMT2` stores ExifIFD tags directly inside IFD0, so `kamadak-exif` assigns
@@ -351,6 +412,16 @@ impl RawExifFields {
             }
             None
         };
+        let as_srat = |f: &exif::Field| -> Option<f32> {
+            if let exif::Value::SRational(ref v) = f.value
+                && let Some(r) = v.first()
+                && r.denom != 0
+            {
+                let val = r.num as f32 / r.denom as f32;
+                return val.is_finite().then_some(val);
+            }
+            None
+        };
 
         for f in exif_data.fields() {
             match f.tag.number() {
@@ -366,7 +437,11 @@ impl RawExifFields {
                 0x8827 if self.iso.is_none() => {
                     self.iso = f.value.get_uint(0).filter(|&v| v > 0).map(|v| v as f32);
                 }
+                0x9204 if self.exposure_bias_ev.is_none() => self.exposure_bias_ev = as_srat(f),
                 0x920A if self.focal_mm.is_none() => self.focal_mm = as_rat(f),
+                0xA402 if self.exposure_mode.is_none() => {
+                    self.exposure_mode = f.value.get_uint(0).and_then(|v| u16::try_from(v).ok());
+                }
                 _ => {}
             }
         }
@@ -387,6 +462,8 @@ impl RawExifFields {
             f_number: self.f_number,
             iso: self.iso,
             focal_mm: self.focal_mm,
+            exposure_mode: self.exposure_mode,
+            exposure_bias_ev: self.exposure_bias_ev,
         })
     }
 }
@@ -536,6 +613,8 @@ pub fn capture_from_immich_asset(asset: &ImmichAsset) -> Option<CaptureInfo> {
             .and_then(|e| e.focal_length)
             .map(|v| v as f32)
             .filter(|&v| v > 0.0 && v.is_finite()),
+        exposure_mode: None,
+        exposure_bias_ev: None,
     })
 }
 
@@ -572,6 +651,8 @@ mod tests {
             f_number: None,
             iso: Some(100.0),
             focal_mm: None,
+            exposure_mode: None,
+            exposure_bias_ev: None,
         };
         let manual_bright = CaptureInfo {
             t_ms: 400,
@@ -580,6 +661,8 @@ mod tests {
             f_number: None,
             iso: Some(100.0),
             focal_mm: None,
+            exposure_mode: None,
+            exposure_bias_ev: None,
         };
         assert_eq!(manual_dark.ev100(), None);
         let diff = manual_dark.relative_ev_diff(&manual_bright).unwrap();
@@ -636,5 +719,88 @@ mod tests {
             parse_capture_timestamp_ms("2026:11:30 10:20:30", None).unwrap()
         );
         assert_eq!(cap.body_hash, hash_camera_body(None, Some("Canon"), None));
+    }
+
+    #[test]
+    fn extracts_exposure_mode_and_bias_in_cr3_and_applies_bias_fallback() {
+        // CMT2 with DateTimeOriginal + ExposureBiasValue (-2/1 SRATIONAL) + ExposureMode (2 = AutoBracket)
+        let dt = b"2026:11:30 10:20:30\0";
+        let mut cmt2 = Vec::new();
+        cmt2.extend_from_slice(b"II");
+        cmt2.extend_from_slice(&42u16.to_le_bytes());
+        cmt2.extend_from_slice(&8u32.to_le_bytes());
+        cmt2.extend_from_slice(&3u16.to_le_bytes()); // 3 entries -> payload starts at 8 + 2 + 3*12 + 4 = 50
+        let dt_off: u32 = 50;
+        let bias_off: u32 = dt_off + dt.len() as u32;
+
+        // Entry 1: DateTimeOriginal (0x9003, ASCII)
+        cmt2.extend_from_slice(&0x9003u16.to_le_bytes());
+        cmt2.extend_from_slice(&2u16.to_le_bytes());
+        cmt2.extend_from_slice(&(dt.len() as u32).to_le_bytes());
+        cmt2.extend_from_slice(&dt_off.to_le_bytes());
+
+        // Entry 2: ExposureBiasValue (0x9204, SRATIONAL = type 10)
+        cmt2.extend_from_slice(&0x9204u16.to_le_bytes());
+        cmt2.extend_from_slice(&10u16.to_le_bytes());
+        cmt2.extend_from_slice(&1u32.to_le_bytes());
+        cmt2.extend_from_slice(&bias_off.to_le_bytes());
+
+        // Entry 3: ExposureMode (0xA402, SHORT = type 3, inline value 2 = AutoBracket)
+        cmt2.extend_from_slice(&0xA402u16.to_le_bytes());
+        cmt2.extend_from_slice(&3u16.to_le_bytes());
+        cmt2.extend_from_slice(&1u32.to_le_bytes());
+        cmt2.extend_from_slice(&2u16.to_le_bytes());
+        cmt2.extend_from_slice(&0u16.to_le_bytes());
+
+        cmt2.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        cmt2.extend_from_slice(dt);
+        cmt2.extend_from_slice(&(-2i32).to_le_bytes());
+        cmt2.extend_from_slice(&1i32.to_le_bytes());
+
+        let wrap_box = |fourcc: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(body);
+            out
+        };
+
+        let mut uuid_body = CANON_CR3_META_UUID.to_vec();
+        uuid_body.extend_from_slice(&wrap_box(b"CMT2", &cmt2));
+        let moov = wrap_box(b"moov", &wrap_box(b"uuid", &uuid_body));
+        let mut cr3 = wrap_box(b"ftyp", b"crx \x00\x00\x00\x01");
+        cr3.extend_from_slice(&moov);
+
+        let dark = extract_cr3_exif_from_header(&cr3).expect("CR3 EXIF parsed");
+        assert!(dark.is_auto_bracket());
+        assert_eq!(dark.exposure_mode, Some(EXIF_EXPOSURE_MODE_AUTO_BRACKET));
+        assert_eq!(dark.exposure_bias_ev, Some(-2.0));
+
+        // Bias fallback when shutter/ISO are unavailable: brighter (+2 EV bias) has lower EV100 (-4 diff vs -2)
+        let bright = CaptureInfo {
+            exposure_bias_ev: Some(2.0),
+            ..dark
+        };
+        assert_eq!(bright.relative_ev_diff(&dark), Some(-4.0));
+        assert_eq!(dark.relative_ev_diff(&bright), Some(4.0));
+
+        // APEX rounding & mild zoom-creep tolerance on lens settings
+        let a = CaptureInfo {
+            f_number: Some(8.0),
+            focal_mm: Some(200.0),
+            ..dark
+        };
+        let b = CaptureInfo {
+            f_number: Some(8.1),
+            focal_mm: Some(203.0),
+            ..dark
+        };
+        assert!(a.same_lens_settings(&b));
+        let zoomed = CaptureInfo {
+            f_number: Some(8.0),
+            focal_mm: Some(250.0),
+            ..dark
+        };
+        assert!(!a.same_lens_settings(&zoomed));
     }
 }

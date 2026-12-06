@@ -252,6 +252,29 @@ export function baseName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
+/** Returns the parent directory of a local POSIX or Windows path, or `undefined` at filesystem root. */
+export function parentDir(path: string | null | undefined): string | undefined {
+  if (!path) return undefined;
+  const trimmed = path.replace(/[\\/]+$/, "");
+  if (!trimmed || /^[A-Za-z]:$/.test(trimmed)) return undefined;
+
+  if (trimmed.startsWith("\\\\")) {
+    const parts = trimmed.slice(2).split("\\").filter(Boolean);
+    if (parts.length <= 2) return undefined;
+    return `\\\\${parts.slice(0, -1).join("\\")}`;
+  }
+
+  const sepIdx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (sepIdx < 0) return undefined;
+  if (sepIdx === 0) return "/";
+
+  const candidate = trimmed.slice(0, sepIdx);
+  if (/^[A-Za-z]:$/.test(candidate)) {
+    return `${candidate}\\`;
+  }
+  return candidate;
+}
+
 export function splitFolderDisplay(path: string): {
   name: string;
   parent: string | null;

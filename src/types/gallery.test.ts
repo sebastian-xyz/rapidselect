@@ -6,6 +6,7 @@ import {
   IMMICH_PATH_PREFIX,
   isImmichPath,
   mediaUrl,
+  parentDir,
   pathsEqual,
   splitFolderDisplay,
 } from "./gallery";
@@ -62,6 +63,21 @@ describe("gallery utilities", () => {
       parent: null,
       parentTrail: null,
     });
+  });
+
+  it("computes parent directories across POSIX, Windows, and UNC paths", () => {
+    expect(parentDir("/home/user/Pictures/2026/2026-11-13")).toBe("/home/user/Pictures/2026");
+    expect(parentDir("/home/user/Pictures/2026/2026-11-13/")).toBe("/home/user/Pictures/2026");
+    expect(parentDir("/photos")).toBe("/");
+    expect(parentDir("/")).toBeUndefined();
+    expect(parentDir("C:\\Users\\Alice\\Pictures\\2026-11-13")).toBe("C:\\Users\\Alice\\Pictures");
+    expect(parentDir("C:\\Users\\Alice\\Pictures\\2026-11-13\\")).toBe("C:\\Users\\Alice\\Pictures");
+    expect(parentDir("C:\\Photos")).toBe("C:\\");
+    expect(parentDir("C:\\")).toBeUndefined();
+    expect(parentDir("\\\\nas\\photos\\2026")).toBe("\\\\nas\\photos");
+    expect(parentDir("\\\\nas\\photos")).toBeUndefined();
+    expect(parentDir(null)).toBeUndefined();
+    expect(parentDir(undefined)).toBeUndefined();
   });
 
   it("formats byte sizes cleanly", () => {

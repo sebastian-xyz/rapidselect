@@ -185,12 +185,11 @@ pub fn windowed_spectrum_64(pixels: &[f32; THUMB_PIXELS]) -> Box<[C32; THUMB_PIX
     grid
 }
 
-/// Finds translation `(dx, dy)` such that `b(x, y) ≈ a(x - dx, y - dy)` via regularized
-/// phase correlation on precomputed 64×64 spectra.
-///
-/// The light adaptive floor (`0.015 * max_norm`) prevents noise amplification on flat,
-/// dark, or heavily blurred bokeh frames while preserving pixel-exact edge registration.
-pub fn phase_shift_from_spectra(fa: &[C32; THUMB_PIXELS], fb: &[C32; THUMB_PIXELS]) -> (i32, i32) {
+/// Computes the inverse regularized cross-power surface on a 64×64 grid.
+fn cross_power_surface(
+    fa: &[C32; THUMB_PIXELS],
+    fb: &[C32; THUMB_PIXELS],
+) -> Option<Box<[C32; THUMB_PIXELS]>> {
     let mut cross = Box::new([C32::default(); THUMB_PIXELS]);
     let mut max_norm = 0.0f32;
 
@@ -204,7 +203,7 @@ pub fn phase_shift_from_spectra(fa: &[C32; THUMB_PIXELS], fb: &[C32; THUMB_PIXEL
     }
 
     if max_norm <= 1e-9 {
-        return (0, 0);
+        return None;
     }
 
     let floor = (max_norm * 0.015).max(1e-9);
@@ -214,6 +213,27 @@ pub fn phase_shift_from_spectra(fa: &[C32; THUMB_PIXELS], fb: &[C32; THUMB_PIXEL
     }
 
     fft_2d_64(&mut cross, true);
+    Some(cross)
+}
+
+#[inline]
+fn wrap_coord(v: usize) -> i32 {
+    if v > THUMB_DIM / 2 {
+        v as i32 - THUMB_DIM as i32
+    } else {
+        v as i32
+    }
+}
+
+/// Finds translation `(dx, dy)` such that `b(x, y) ≈ a(x - dx, y - dy)` via regularized
+/// phase correlation on precomputed 64×64 spectra.
+///
+/// The light adaptive floor (`0.015 * max_norm`) prevents noise amplification on flat,
+/// dark, or heavily blurred bokeh frames while preserving pixel-exact edge registration.
+pub fn phase_shift_from_spectra(fa: &[C32; THUMB_PIXELS], fb: &[C32; THUMB_PIXELS]) -> (i32, i32) {
+    let Some(cross) = cross_power_surface(fa, fb) else {
+        return (0, 0);
+    };
 
     let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;
@@ -224,14 +244,68 @@ pub fn phase_shift_from_spectra(fa: &[C32; THUMB_PIXELS], fb: &[C32; THUMB_PIXEL
         }
     }
 
-    let wrap = |v: usize| -> i32 {
-        if v > THUMB_DIM / 2 {
-            v as i32 - THUMB_DIM as i32
-        } else {
-            v as i32
-        }
+    (
+        wrap_coord(best_idx % THUMB_DIM),
+        wrap_coord(best_idx / THUMB_DIM),
+    )
+}
+
+/// Returns up to `top_k` distinct translation candidates `(dx, dy)` strictly inside
+/// `|dx| <= max_shift_px && |dy| <= max_shift_px`, plus `(0, 0)` always included.
+///
+/// Bounding the search window prevents spurious noise/aliasing peaks outside `max_shift`
+/// (common on clipped HDR skies, moving clouds, or periodic foliage) from discarding a
+/// valid near-zero alignment.
+pub fn phase_shift_candidates(
+    fa: &[C32; THUMB_PIXELS],
+    fb: &[C32; THUMB_PIXELS],
+    max_shift_px: i32,
+    top_k: usize,
+) -> Vec<(i32, i32)> {
+    let limit = max_shift_px.clamp(0, (THUMB_DIM / 2) as i32);
+    let Some(cross) = cross_power_surface(fa, fb) else {
+        return vec![(0, 0)];
     };
-    (wrap(best_idx % THUMB_DIM), wrap(best_idx / THUMB_DIM))
+
+    let mut scored: Vec<(f32, i32, i32)> = Vec::new();
+    for y in 0..THUMB_DIM {
+        let dy = wrap_coord(y);
+        if dy.abs() > limit {
+            continue;
+        }
+        let row = y * THUMB_DIM;
+        for x in 0..THUMB_DIM {
+            let dx = wrap_coord(x);
+            if dx.abs() > limit {
+                continue;
+            }
+            let val = cross[row + x].re;
+            if val.is_finite() {
+                scored.push((val, dx, dy));
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut out: Vec<(i32, i32)> = Vec::with_capacity(top_k + 1);
+    for &(_val, dx, dy) in &scored {
+        if out.len() >= top_k {
+            break;
+        }
+        // Require at least 2 px separation between peaks so we explore genuinely distinct alignments
+        let too_close = out
+            .iter()
+            .any(|&(ox, oy)| (ox - dx).abs() <= 1 && (oy - dy).abs() <= 1);
+        if !too_close {
+            out.push((dx, dy));
+        }
+    }
+
+    if !out.contains(&(0, 0)) {
+        out.push((0, 0));
+    }
+    out
 }
 
 #[cfg(test)]

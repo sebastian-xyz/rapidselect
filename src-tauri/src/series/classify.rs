@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use super::capture::CaptureInfo;
 use super::cluster::RawSeries;
 use super::config::SeriesConfig;
-use super::distance::SeriesItem;
+use super::distance::{DistCache, SeriesItem, gap_s, visual_distance};
 use super::features::ImageFeatures;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +43,7 @@ pub fn classify_series(
     items: &[SeriesItem],
     series: &RawSeries,
     cfg: &SeriesConfig,
+    dist_cache: Option<&DistCache>,
 ) -> (SeriesKind, f32) {
     if series.members.len() < 2 {
         return (SeriesKind::Similar, 1.0);
@@ -54,15 +55,16 @@ pub fn classify_series(
         .iter()
         .map(|&i| items[i].feat.as_deref())
         .collect();
+    let max_shift = max_adjacent_shift(items, &series.members, cfg, dist_cache);
 
     if cfg.detect_hdr
-        && let Some(conf) = hdr_score(&caps, &feats, cfg)
+        && let Some(conf) = hdr_score(&caps, &feats, max_shift, cfg)
     {
         return (SeriesKind::Hdr, conf);
     }
 
     if cfg.detect_focus_stack
-        && let Some(conf) = focus_stack_score(&caps, &feats, cfg)
+        && let Some(conf) = focus_stack_score(&caps, &feats, max_shift, cfg)
     {
         return (SeriesKind::FocusStack, conf);
     }
@@ -70,30 +72,62 @@ pub fn classify_series(
     (SeriesKind::Similar, 1.0)
 }
 
+/// Computes the largest normalized translation shift (`max(|dx|, |dy|)`) across consecutive members.
+/// Uses cached pairwise distances when available (zero extra FFT cost).
+fn max_adjacent_shift(
+    items: &[SeriesItem],
+    members: &[usize],
+    cfg: &SeriesConfig,
+    dist_cache: Option<&DistCache>,
+) -> f32 {
+    let mut worst = 0.0f32;
+    for w in members.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let key = (a.min(b), a.max(b));
+        let shift = if let Some(cached) = dist_cache.and_then(|dc| dc.pairs.get(&key)) {
+            cached.shift
+        } else if let (Some(fa), Some(fb)) = (items[a].feat.as_deref(), items[b].feat.as_deref()) {
+            let exp_shift = items[a].cap.is_auto_bracket()
+                || items[b].cap.is_auto_bracket()
+                || items[a]
+                    .cap
+                    .relative_ev_diff(&items[b].cap)
+                    .is_some_and(|d| d.abs() >= 0.3);
+            visual_distance(&fa.thumb, &fb.thumb, exp_shift, cfg.max_shift, None, None).shift
+        } else {
+            (0.0, 0.0)
+        };
+        worst = worst.max(shift.0.abs().max(shift.1.abs()));
+    }
+    worst
+}
+
 fn hdr_score(
     caps: &[CaptureInfo],
     feats: &[Option<&ImageFeatures>],
+    max_shift: f32,
     cfg: &SeriesConfig,
 ) -> Option<f32> {
     if caps.len() < 2 {
         return None;
     }
 
-    // Aperture & focal length must remain constant (when reported by lens)
-    let fixed = caps.windows(2).all(|w| {
-        let f_ok = match (w[0].f_number, w[1].f_number) {
-            (Some(a), Some(b)) => (a - b).abs() < 0.05,
-            (None, None) => true,
-            _ => false,
-        };
-        let focal_ok = match (w[0].focal_mm, w[1].focal_mm) {
-            (Some(a), Some(b)) => (a - b).abs() < 0.5,
-            (None, None) => true,
-            _ => false,
-        };
-        f_ok && focal_ok
-    });
-    if !fixed {
+    // Aperture & focal length must remain constant (with APEX rounding & slight zoom-creep tolerance)
+    if !caps.windows(2).all(|w| w[0].same_lens_settings(&w[1])) {
+        return None;
+    }
+
+    let aeb_count = caps.iter().filter(|c| c.is_auto_bracket()).count();
+    let is_aeb = aeb_count * 2 >= caps.len();
+
+    // Real HDR merge sets require tight framing alignment (rejects panned shots with AE drift)
+    let max_shift_allowed = if is_aeb { 0.10 } else { 0.07 };
+    if max_shift > max_shift_allowed {
+        return None;
+    }
+
+    // Non-AEB manual brackets should be captured closely together (<= 15s between frames)
+    if !is_aeb && caps.windows(2).any(|w| gap_s(&w[0], &w[1]) > 15.0) {
         return None;
     }
 
@@ -112,7 +146,36 @@ fn hdr_score(
         return None;
     }
 
-    // Luminance plausibility: lower EV100 (more light reaching sensor) => brighter preview
+    // Verify true bracketing distribution rather than casual single-frame AE drift
+    let mut sorted_evs = rel_evs.clone();
+    sorted_evs.sort_by(f32::total_cmp);
+    let median_ev = sorted_evs[sorted_evs.len() / 2];
+
+    let distinct_levels: HashSet<i32> = rel_evs.iter().map(|v| (v * 4.0).round() as i32).collect();
+    if distinct_levels.len() < 2 {
+        return None;
+    }
+
+    if !is_aeb {
+        if caps.len() == 2 {
+            // 2-shot non-AEB brackets are rare: require tripod-tight alignment & clear >= 1.4 EV spread
+            if max_shift > 0.035 || spread < 1.4 {
+                return None;
+            }
+        } else {
+            // For 3+ frames without EXIF AutoBracket, require at least 2 frames differing meaningfully
+            // from the median EV (filters out normal bursts where only 1 frame drifted in Auto-Exposure).
+            let deviating = rel_evs
+                .iter()
+                .filter(|&&ev| (ev - median_ev).abs() >= 0.35)
+                .count();
+            if deviating < 2 {
+                return None;
+            }
+        }
+    }
+
+    // Luminance plausibility gate: lower EV100 (more light reaching sensor) => brighter preview
     let mut all_have_luma = true;
     let mut consistent = true;
     for a in 0..caps.len() {
@@ -125,27 +188,37 @@ fn hdr_score(
                 all_have_luma = false;
                 continue;
             };
-            // If `a` is significantly brighter exposure than `b` (rel_evs[a] < rel_evs[b] - 0.3),
-            // we expect `fa.mean_luma >= fb.mean_luma - 2.0`.
-            if rel_evs[a] < rel_evs[b] - 0.3 && fa.mean_luma + 2.0 < fb.mean_luma {
+            // If `a` is significantly brighter exposure than `b` (rel_evs[a] < rel_evs[b] - 0.5),
+            // we expect `fa.mean_luma >= fb.mean_luma - 3.0`.
+            if rel_evs[a] < rel_evs[b] - 0.5 && fa.mean_luma + 3.0 < fb.mean_luma {
                 consistent = false;
             }
         }
     }
 
-    Some(if all_have_luma && consistent {
-        0.9
+    if !consistent && !is_aeb {
+        return None;
+    }
+
+    Some(if is_aeb && consistent {
+        0.95
+    } else if all_have_luma && consistent {
+        0.90
     } else {
-        0.6
+        0.75
     })
 }
 
 fn focus_stack_score(
     caps: &[CaptureInfo],
     feats: &[Option<&ImageFeatures>],
+    max_shift: f32,
     cfg: &SeriesConfig,
 ) -> Option<f32> {
     if caps.len() < 3 {
+        return None;
+    }
+    if max_shift > 0.08 {
         return None;
     }
     if !caps.windows(2).all(|w| w[0].same_exposure_settings(&w[1])) {

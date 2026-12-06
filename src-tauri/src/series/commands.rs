@@ -124,6 +124,8 @@ pub async fn analyze_series(
                         f_number: None,
                         iso: None,
                         focal_mm: None,
+                        exposure_mode: None,
+                        exposure_bias_ev: None,
                     });
                     let confirmed_tags = sidecars
                         .get(&shot.primary_path)
@@ -237,7 +239,8 @@ pub async fn analyze_series(
                     .iter()
                     .map(|it| it.primary_path.clone())
                     .collect();
-                let dtos = build_cluster_dtos(&items, &clusters, ci, &log, &live_cfg);
+                let dtos =
+                    build_cluster_dtos(&items, &clusters, ci, &log, Some(&dist_cache), &live_cfg);
 
                 if let Ok(mut g) = series_state.active.lock()
                     && let Some(sess) = g.as_mut()
@@ -338,6 +341,8 @@ pub async fn analyze_series(
                         f_number: None,
                         iso: None,
                         focal_mm: None,
+                        exposure_mode: None,
+                        exposure_bias_ev: None,
                     });
                 let confirmed_tags = sidecars
                     .get(&shot.primary_path)
@@ -468,7 +473,8 @@ pub async fn analyze_series(
                 .iter()
                 .map(|it| it.primary_path.clone())
                 .collect();
-            let dtos = build_cluster_dtos(&items, &clusters, ci, &log, &live_cfg);
+            let dtos =
+                build_cluster_dtos(&items, &clusters, ci, &log, Some(&dist_cache), &live_cfg);
 
             if let Ok(mut g) = series_state.active.lock()
                 && let Some(sess) = g.as_mut()

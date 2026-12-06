@@ -558,6 +558,7 @@ pub(crate) fn build_cluster_dtos(
     clusters: &[Range<usize>],
     cluster_idx: usize,
     log: &[MergeStep],
+    dist_cache: Option<&DistCache>,
     cfg: &SeriesConfig,
 ) -> Vec<SeriesDto> {
     let Some(range) = clusters.get(cluster_idx) else {
@@ -598,7 +599,7 @@ pub(crate) fn build_cluster_dtos(
                 .collect(),
         };
 
-        let (kind, confidence) = classify_series(items, &filtered_raw, cfg);
+        let (kind, confidence) = classify_series(items, &filtered_raw, cfg, dist_cache);
         let first_item = &items[filtered_raw.members[0]];
         let path_tag = (fnv1a_64(first_item.primary_path.as_bytes()) & 0xffff) as u16;
         let id = format!(
@@ -649,6 +650,7 @@ pub(crate) fn build_all_session_dtos(
                 &session.clusters,
                 ci,
                 log,
+                session.dist_caches.get(&ci),
                 cfg,
             ));
         }
@@ -755,14 +757,14 @@ mod tests {
     ) -> SeriesItem {
         let feat = thumb.map(|t| {
             let mut hist = [0f32; 64];
+            // Neutral gray chromaticity in bins 0..48 (weight 0.75) + 16-bin luma in 48..64 (weight 0.25),
+            // matching `extract_features_from_image`.
+            hist[3 * 6 + 3] = 0.75;
             let mut luma_sum = 0f64;
+            let luma_w = 0.25 / (THUMB_PIXELS as f32);
             for &v in t.iter() {
-                hist[(v >> 2) as usize] += 1.0;
+                hist[48 + (v >> 4) as usize] += luma_w;
                 luma_sum += f64::from(v);
-            }
-            let inv = 1.0 / (THUMB_PIXELS as f32);
-            for h in &mut hist {
-                *h *= inv;
             }
             Arc::new(ImageFeatures {
                 source: FeatureSource::Preview,
@@ -785,6 +787,8 @@ mod tests {
                 f_number,
                 iso: Some(100.0),
                 focal_mm,
+                exposure_mode: None,
+                exposure_bias_ev: None,
             },
             feat,
             size_bytes: 1_000_000,
@@ -941,9 +945,9 @@ mod tests {
                 },
             ]
         );
-        // Cut at 0 -> all singletons; cut > 1 -> single merged cluster
+        // Cut at 0 -> all singletons; cut > 1 still keeps unrelated scenes split via visual veto
         assert_eq!(cut(clusters[0].clone(), &log, 0.0).len(), 8);
-        assert_eq!(cut(clusters[0].clone(), &log, 1.1).len(), 1);
+        assert_eq!(cut(clusters[0].clone(), &log, 1.1).len(), 2);
     }
 
     #[test]
@@ -1022,7 +1026,7 @@ mod tests {
             series.iter().map(|s| s.members.clone()).collect::<Vec<_>>(),
             vec![vec![0, 1, 2], vec![3]]
         );
-        let (kind, conf) = classify_series(&items, &series[0], &cfg);
+        let (kind, conf) = classify_series(&items, &series[0], &cfg, Some(&cache));
         assert_eq!(kind, SeriesKind::Hdr);
         assert!(
             conf >= 0.85,
@@ -1092,24 +1096,39 @@ mod tests {
         let log = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
         let series = cut(clusters[0].clone(), &log, cfg.cut);
         assert_eq!(series.len(), 2, "3-shot manual HDR + 1 undecoded singleton");
-        let (kind, _) = classify_series(&items, &series[0], &cfg);
+        let (kind, _) = classify_series(&items, &series[0], &cfg, Some(&cache));
         assert_eq!(kind, SeriesKind::Hdr);
     }
 
     #[test]
     fn focus_stack_classifier_detects_moving_sharp_plane_and_rejects_flat_burst() {
-        // Synthesize 4 images (640×480) where crisp checkerboard detail moves across 4 horizontal bands
+        // Synthesize 4 images (640×480) sharing a static macro subject silhouette while a
+        // zero-mean crisp checkerboard focus plane moves across 4 horizontal bands
         let make_focus_img = |sharp_band: usize| -> Arc<ImageFeatures> {
-            let mut rgb = image::RgbImage::from_pixel(640, 480, image::Rgb([110, 115, 120]));
+            let mut rgb = image::RgbImage::new(640, 480);
             let y0 = (sharp_band * 120) as u32;
             let y1 = y0 + 120;
-            for y in y0..y1 {
+            for y in 0..480 {
+                let fy = y as f32 / 480.0;
                 for x in 0..640 {
-                    let v = if ((x / 2) + (y / 2)) % 2 == 0 {
-                        220
+                    let fx = x as f32 / 640.0;
+                    // Static curved macro petals/rings (anchors spatial registration at 0 shift)
+                    let dx = fx - 0.5;
+                    let dy = fy - 0.5;
+                    let r = (dx * dx + dy * dy).sqrt();
+                    let base = 128.0
+                        + 42.0 * (r * 18.0).cos()
+                        + 24.0 * (fx * 11.0).sin() * (fy * 9.0).cos();
+                    let delta = if (y0..y1).contains(&y) {
+                        if ((x / 2) + (y / 2)) % 2 == 0 {
+                            45.0
+                        } else {
+                            -45.0
+                        }
                     } else {
-                        40
+                        0.0
                     };
+                    let v = (base + delta).clamp(0.0, 255.0) as u8;
                     rgb.put_pixel(x, y, image::Rgb([v, v, v]));
                 }
             }
@@ -1131,6 +1150,8 @@ mod tests {
                     f_number: Some(5.6),
                     iso: Some(100.0),
                     focal_mm: Some(90.0),
+                    exposure_mode: None,
+                    exposure_bias_ev: None,
                 },
                 feat: Some(make_focus_img(k)),
                 size_bytes: 500_000,
@@ -1144,7 +1165,7 @@ mod tests {
             outliers: Vec::new(),
         };
         let cfg = SeriesConfig::default();
-        let (kind, conf) = classify_series(&items, &raw, &cfg);
+        let (kind, conf) = classify_series(&items, &raw, &cfg, None);
         assert_eq!(kind, SeriesKind::FocusStack);
         assert!(
             conf >= 0.75,
@@ -1160,7 +1181,7 @@ mod tests {
                 it
             })
             .collect();
-        let (flat_kind, _) = classify_series(&flat_items, &raw, &cfg);
+        let (flat_kind, _) = classify_series(&flat_items, &raw, &cfg, None);
         assert_eq!(flat_kind, SeriesKind::Similar);
     }
 
@@ -1348,7 +1369,7 @@ mod tests {
         assert_eq!(clusters, vec![0..4]);
         let mut cache = DistCache::default();
         let log = cluster_log(&items, 0..4, &cfg, &mut cache);
-        let dtos = build_cluster_dtos(&items, &clusters, 0, &log, &cfg);
+        let dtos = build_cluster_dtos(&items, &clusters, 0, &log, Some(&cache), &cfg);
         assert_eq!(
             dtos.len(),
             2,
@@ -1399,7 +1420,7 @@ mod tests {
         .feat
         .unwrap();
 
-        // Two visually identical shots 25s apart -> singletons under General (max_gap_s = 10s), so feat = None
+        // Two visually identical shots 25s apart -> singletons under General (max_gap_s = 20s), so feat = None
         let i1 = make_item("s1", 5, 0, Some(0.01), Some(8.0), Some(24.0), None);
         let i2 = make_item("s2", 5, 25_000, Some(0.01), Some(8.0), Some(24.0), None);
         let general = SeriesConfig::preset(ShootingProfile::General);
@@ -1454,5 +1475,388 @@ mod tests {
         let cached_dtos = build_all_session_dtos(&cached_session, &landscape);
         assert_eq!(cached_dtos.len(), 1);
         assert_eq!(cached_dtos[0].members.len(), 2);
+    }
+
+    /// Synthesizes a 64×64 outdoor scene with a strong shared bright-sky-top / dark-ground-bottom
+    /// vertical lighting gradient plus distinct foreground object silhouettes (e.g. tower vs hills/trees).
+    fn make_sky_ground_scene(variant: u8) -> Box<[u8; THUMB_PIXELS]> {
+        let sc = make_scene(if variant == 0 { 101 } else { 202 }, 96);
+        let mut out = Box::new([0u8; THUMB_PIXELS]);
+        for y in 0..THUMB_DIM {
+            // Smooth bright sky fading to dark ground (the exact gradient that fools raw grayscale NCC)
+            let t = y as f32 / (THUMB_DIM - 1) as f32;
+            let sky_grad = 225.0 * (1.0 - t) + 35.0 * t;
+            for x in 0..THUMB_DIM {
+                let mut v = sky_grad + (sc[(y + 10) * 96 + (x + 10)] - 0.5) * 45.0;
+                if variant == 0 {
+                    // Distinct object A: tall dark building on the left + bright arch on the right
+                    if (8..22).contains(&x) && y >= 14 {
+                        v -= 85.0;
+                    }
+                    if (44..56).contains(&x) && (22..48).contains(&y) {
+                        v += 55.0;
+                    }
+                } else {
+                    // Distinct object B: dark mountain peak in the center + dark tree on far right
+                    let dx = x.abs_diff(34);
+                    if y >= 16 + dx {
+                        v -= 80.0;
+                    }
+                    if (52..61).contains(&x) && y >= 20 {
+                        v -= 70.0;
+                    }
+                }
+                out[y * THUMB_DIM + x] = v.clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn unrelated_landscapes_with_same_sky_ground_gradient_do_not_merge() {
+        let mut items = vec![
+            make_item(
+                "land_a",
+                1,
+                0,
+                Some(1.0 / 250.0),
+                Some(8.0),
+                Some(35.0),
+                Some(make_sky_ground_scene(0)),
+            ),
+            make_item(
+                "land_b",
+                1,
+                1000,
+                Some(1.0 / 250.0),
+                Some(8.0),
+                Some(35.0),
+                Some(make_sky_ground_scene(1)),
+            ),
+        ];
+        let cfg = SeriesConfig::default();
+        let clusters = time_clusters(&mut items, &cfg);
+        assert_eq!(clusters, vec![0..2]);
+        let mut cache = DistCache::default();
+        let p01 = cache.pair(&items, 0, 1, &cfg);
+        let log = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
+        let series = cut(clusters[0].clone(), &log, cfg.cut);
+        assert_eq!(
+            series.len(),
+            2,
+            "unrelated landscapes sharing only sky/ground gradient must NOT merge (pair={p01:?}): {series:?}"
+        );
+    }
+
+    #[test]
+    fn wide_five_shot_hdr_bracket_with_clipping_and_handheld_shift_stays_one_hdr() {
+        let s = 96;
+        let sc = make_scene(44, s);
+        // Realistic 9-stop high-dynamic-range radiance scene (2^(sc * 9.0)):
+        // -4 EV exposes bright highlights (clipping deep shadows), +4 EV exposes deep shadows
+        // (clipping bright highlights to 255), with mild handheld wobble (±1..2 px).
+        let crop_hdr_thumb = |ox: usize, oy: usize, ev_offset: f32| -> Box<[u8; THUMB_PIXELS]> {
+            let mut out = Box::new([0u8; THUMB_PIXELS]);
+            let exp_scale = 2.0f32.powf(ev_offset);
+            for i in 0..THUMB_PIXELS {
+                let y = i / THUMB_DIM;
+                let x = i % THUMB_DIM;
+                let stops = sc[(oy + y) * s + (ox + x)] * 9.0 - 4.5; // [-4.5 .. +4.5] stops
+                let lin = 0.25 * 2.0f32.powf(stops) * exp_scale;
+                // sRGB-like gamma (~1/2.2) with hard sensor clipping at [0, 255]
+                let enc = (lin.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round();
+                out[i] = enc.clamp(0.0, 255.0) as u8;
+            }
+            out
+        };
+        let specs: [(&str, i64, f32, f32, usize, usize); 5] = [
+            ("h1", 0, 1.0 / 1000.0, -4.0, 10, 10),
+            ("h2", 250, 1.0 / 250.0, -2.0, 11, 10),
+            ("h3", 500, 1.0 / 60.0, 0.0, 11, 11),
+            ("h4", 750, 1.0 / 15.0, 2.0, 12, 11),
+            ("h5", 1000, 1.0 / 4.0, 4.0, 12, 12),
+        ];
+        let mut items: Vec<SeriesItem> = specs
+            .iter()
+            .map(|&(name, t_ms, exp, ev, ox, oy)| {
+                let mut it = make_item(
+                    name,
+                    1,
+                    t_ms,
+                    Some(exp),
+                    Some(8.0),
+                    Some(24.0),
+                    Some(crop_hdr_thumb(ox, oy, ev)),
+                );
+                it.cap.exposure_mode = Some(capture::EXIF_EXPOSURE_MODE_AUTO_BRACKET);
+                it
+            })
+            .collect();
+
+        let cfg = SeriesConfig::default();
+        let clusters = time_clusters(&mut items, &cfg);
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
+        let p34 = cache.pair(&items, 3, 4, &cfg);
+        let series = cut(clusters[0].clone(), &log, cfg.cut);
+        assert_eq!(
+            series.len(),
+            1,
+            "5-shot HDR bracket should remain a single merged series (p34={p34:?}): {series:?}"
+        );
+        assert_eq!(series[0].members, vec![0, 1, 2, 3, 4]);
+        let (kind, conf) = classify_series(&items, &series[0], &cfg, Some(&cache));
+        assert_eq!(kind, SeriesKind::Hdr);
+        assert!(
+            conf >= 0.9,
+            "AEB 5-shot HDR confidence should be high: {conf}"
+        );
+    }
+
+    #[test]
+    fn normal_burst_with_single_frame_ae_drift_does_not_classify_as_hdr() {
+        let s = 96;
+        let sc = make_scene(55, s);
+        let items = vec![
+            make_item(
+                "ae1",
+                1,
+                0,
+                Some(1.0 / 125.0),
+                Some(5.6),
+                Some(50.0),
+                Some(crop_thumb(&sc, s, 10, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "ae2",
+                1,
+                300,
+                Some(1.0 / 125.0),
+                Some(5.6),
+                Some(50.0),
+                Some(crop_thumb(&sc, s, 11, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "ae3",
+                1,
+                600,
+                Some(1.0 / 125.0),
+                Some(5.6),
+                Some(50.0),
+                Some(crop_thumb(&sc, s, 11, 11, 1.0, 1.0)),
+            ),
+            // Single frame where Auto-Exposure drifted by ~0.9 EV
+            make_item(
+                "ae4",
+                1,
+                900,
+                Some(1.0 / 67.0),
+                Some(5.6),
+                Some(50.0),
+                Some(crop_thumb(&sc, s, 11, 11, 1.45, 1.0)),
+            ),
+        ];
+        let raw = cluster::RawSeries {
+            members: vec![0, 1, 2, 3],
+            outliers: Vec::new(),
+        };
+        let cfg = SeriesConfig::default();
+        let (kind, _) = classify_series(&items, &raw, &cfg, None);
+        assert_eq!(
+            kind,
+            SeriesKind::Similar,
+            "single-frame AE drift in a normal burst must NOT be misclassified as HDR"
+        );
+    }
+
+    #[test]
+    fn panned_sequence_with_ev_spread_does_not_classify_as_hdr() {
+        let s = 128;
+        let sc = make_scene(66, s);
+        // 10 px shift per frame on 64×64 (~15.6% shift) with -2 / 0 / +2 EV spread
+        let items = vec![
+            make_item(
+                "pan1",
+                1,
+                0,
+                Some(1.0 / 240.0),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc, s, 10, 20, 0.35, 1.0)),
+            ),
+            make_item(
+                "pan2",
+                1,
+                500,
+                Some(1.0 / 60.0),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc, s, 20, 20, 1.0, 1.0)),
+            ),
+            make_item(
+                "pan3",
+                1,
+                1000,
+                Some(1.0 / 15.0),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc, s, 30, 20, 2.0, 1.0)),
+            ),
+        ];
+        let raw = cluster::RawSeries {
+            members: vec![0, 1, 2],
+            outliers: Vec::new(),
+        };
+        let cfg = SeriesConfig::default();
+        let (kind, _) = classify_series(&items, &raw, &cfg, None);
+        assert_eq!(
+            kind,
+            SeriesKind::Similar,
+            "panned sequence with large shift must NOT classify as HDR"
+        );
+    }
+
+    #[test]
+    fn orientation_flip_hard_splits_identical_scene() {
+        let s = 96;
+        let sc = make_scene(77, s);
+        let mut a = make_item(
+            "ori_h",
+            1,
+            0,
+            Some(1.0 / 125.0),
+            Some(4.0),
+            Some(50.0),
+            Some(crop_thumb(&sc, s, 10, 10, 1.0, 1.0)),
+        );
+        let mut b = make_item(
+            "ori_v",
+            1,
+            800,
+            Some(1.0 / 125.0),
+            Some(4.0),
+            Some(50.0),
+            Some(crop_thumb(&sc, s, 10, 10, 1.0, 1.0)),
+        );
+        Arc::make_mut(a.feat.as_mut().unwrap()).portrait = false;
+        Arc::make_mut(b.feat.as_mut().unwrap()).portrait = true;
+
+        let mut items = vec![a, b];
+        let cfg = SeriesConfig::default();
+        let clusters = time_clusters(&mut items, &cfg);
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
+        let series = cut(clusters[0].clone(), &log, cfg.cut);
+        assert_eq!(
+            series.len(),
+            2,
+            "landscape-to-portrait orientation flip must hard-split into 2 series"
+        );
+    }
+
+    #[test]
+    fn auto_bracket_burst_splits_cleanly_from_preceding_normal_shots() {
+        let s = 96;
+        let sc = make_scene(88, s);
+        let mk = |name: &str, t_ms: i64, exp: f32, gain: f32, mode: u16| {
+            let mut it = make_item(
+                name,
+                1,
+                t_ms,
+                Some(exp),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc, s, 10, 10, gain, 1.0)),
+            );
+            it.cap.exposure_mode = Some(mode);
+            it
+        };
+        let mut items = vec![
+            mk("n1", 0, 1.0 / 60.0, 1.0, 0),
+            mk("n2", 400, 1.0 / 60.0, 1.0, 0),
+            mk("n3", 800, 1.0 / 60.0, 1.0, 0),
+            mk(
+                "b1",
+                1200,
+                1.0 / 240.0,
+                0.35,
+                capture::EXIF_EXPOSURE_MODE_AUTO_BRACKET,
+            ),
+            mk(
+                "b2",
+                1500,
+                1.0 / 60.0,
+                1.0,
+                capture::EXIF_EXPOSURE_MODE_AUTO_BRACKET,
+            ),
+            mk(
+                "b3",
+                1800,
+                1.0 / 15.0,
+                2.0,
+                capture::EXIF_EXPOSURE_MODE_AUTO_BRACKET,
+            ),
+        ];
+        let cfg = SeriesConfig::default();
+        let clusters = time_clusters(&mut items, &cfg);
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, clusters[0].clone(), &cfg, &mut cache);
+        let dtos = build_cluster_dtos(&items, &clusters, 0, &log, Some(&cache), &cfg);
+        assert_eq!(
+            dtos.len(),
+            2,
+            "normal burst and immediately following AEB burst must split cleanly: {dtos:?}"
+        );
+        assert_eq!(dtos[0].kind, SeriesKind::Similar);
+        assert_eq!(dtos[0].members.len(), 3);
+        assert_eq!(dtos[1].kind, SeriesKind::Hdr);
+        assert_eq!(dtos[1].members.len(), 3);
+    }
+
+    #[test]
+    fn contradictory_luminance_rejects_non_aeb_hdr() {
+        let s = 96;
+        let sc = make_scene(91, s);
+        // EXIF claims frame 3 is +2 EV brighter than frame 1, yet frame 3 is visually darker
+        let items = vec![
+            make_item(
+                "c1",
+                1,
+                0,
+                Some(1.0 / 240.0),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc, s, 10, 10, 2.0, 1.0)),
+            ),
+            make_item(
+                "c2",
+                1,
+                300,
+                Some(1.0 / 60.0),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc, s, 10, 10, 1.0, 1.0)),
+            ),
+            make_item(
+                "c3",
+                1,
+                600,
+                Some(1.0 / 15.0),
+                Some(8.0),
+                Some(35.0),
+                Some(crop_thumb(&sc, s, 10, 10, 0.35, 1.0)),
+            ),
+        ];
+        let raw = cluster::RawSeries {
+            members: vec![0, 1, 2],
+            outliers: Vec::new(),
+        };
+        let cfg = SeriesConfig::default();
+        let (kind, _) = classify_series(&items, &raw, &cfg, None);
+        assert_eq!(
+            kind,
+            SeriesKind::Similar,
+            "contradictory luminance without EXIF AutoBracket must NOT classify as HDR"
+        );
     }
 }

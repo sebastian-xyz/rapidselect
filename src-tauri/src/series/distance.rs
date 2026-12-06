@@ -1,5 +1,6 @@
-//! Pairwise visual + color distance (with cached 2D-FFT spectra and histogram equalization
-//! for exposure brackets) plus boundary terms for time gap and camera settings.
+//! Pairwise visual (luma + local high-pass structure) + chromaticity distance with
+//! bounded top-K 2D-FFT alignment, clipped-pixel-masked log-luminance matching for HDR
+//! brackets, plus physical veto gates for orientation/zoom changes and concave time gap.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use super::capture::CaptureInfo;
 use super::config::SeriesConfig;
 use super::features::{FeatureSource, ImageFeatures};
-use super::fft64::{C32, THUMB_DIM, THUMB_PIXELS, phase_shift_from_spectra, windowed_spectrum_64};
+use super::fft64::{C32, THUMB_DIM, THUMB_PIXELS, phase_shift_candidates, windowed_spectrum_64};
 
 /// Minimal view of a series item needed by distance & clustering routines.
 #[derive(Debug, Clone)]
@@ -33,14 +34,23 @@ pub fn hist_dist(a: &[f32; 64], b: &[f32; 64]) -> f32 {
     (1.0 - bc).clamp(0.0, 1.0).sqrt()
 }
 
-fn to_f32_grid(thumb: &[u8; THUMB_PIXELS], equalize: bool) -> [f32; THUMB_PIXELS] {
+fn to_luma_grid(thumb: &[u8; THUMB_PIXELS], log_space: bool) -> [f32; THUMB_PIXELS] {
     let mut out = [0f32; THUMB_PIXELS];
-    if !equalize {
+    if log_space {
+        // Log-luminance converts multiplicative exposure scaling (2^ΔEV) into an additive constant,
+        // which cancels out identically in zero-mean NCC and local high-pass filtering.
+        for (dst, &src) in out.iter_mut().zip(thumb.iter()) {
+            *dst = (f32::from(src) + 8.0).ln();
+        }
+    } else {
         for (dst, &src) in out.iter_mut().zip(thumb.iter()) {
             *dst = f32::from(src);
         }
-        return out;
     }
+    out
+}
+
+fn to_equalized_grid(thumb: &[u8; THUMB_PIXELS]) -> [f32; THUMB_PIXELS] {
     let mut hist = [0u32; 256];
     for &v in thumb.iter() {
         hist[usize::from(v)] += 1;
@@ -52,16 +62,67 @@ fn to_f32_grid(thumb: &[u8; THUMB_PIXELS], equalize: bool) -> [f32; THUMB_PIXELS
         acc += c;
         cdf[i] = (acc as f32) * inv;
     }
+    let mut out = [0f32; THUMB_PIXELS];
     for (dst, &src) in out.iter_mut().zip(thumb.iter()) {
         *dst = cdf[usize::from(src)];
     }
     out
 }
 
-/// Normalized cross-correlation of `a(x - dx, y - dy)` and `b(x, y)` over their overlap region.
-fn ncc_shifted(a: &[f32; THUMB_PIXELS], b: &[f32; THUMB_PIXELS], dx: i32, dy: i32) -> f32 {
+/// Local high-pass filter `I - box_blur_9x9(I)` (radius 4) computed via separable 1D passes.
+///
+/// Removes global low-frequency lighting gradients (such as "bright sky on top / dark ground
+/// on bottom") so two unrelated outdoor landscapes no longer correlate falsely, while keeping
+/// medium-scale object silhouettes (people, buildings, trees) intact across mild shake.
+fn high_pass_9x9(src: &[f32; THUMB_PIXELS]) -> [f32; THUMB_PIXELS] {
+    const R: isize = 4;
+    let dim = THUMB_DIM as isize;
+
+    let mut tmp = [0f32; THUMB_PIXELS];
+    for y in 0..THUMB_DIM {
+        let row = y * THUMB_DIM;
+        for x in 0..THUMB_DIM {
+            let x0 = (x as isize - R).max(0) as usize;
+            let x1 = (x as isize + R).min(dim - 1) as usize;
+            let mut sum = 0.0f32;
+            for xx in x0..=x1 {
+                sum += src[row + xx];
+            }
+            tmp[row + x] = sum / ((x1 - x0 + 1) as f32);
+        }
+    }
+
+    let mut out = [0f32; THUMB_PIXELS];
+    for y in 0..THUMB_DIM {
+        let y0 = (y as isize - R).max(0) as usize;
+        let y1 = (y as isize + R).min(dim - 1) as usize;
+        let inv_h = 1.0 / ((y1 - y0 + 1) as f32);
+        let row = y * THUMB_DIM;
+        for x in 0..THUMB_DIM {
+            let mut sum = 0.0f32;
+            for yy in y0..=y1 {
+                sum += tmp[yy * THUMB_DIM + x];
+            }
+            out[row + x] = src[row + x] - sum * inv_h;
+        }
+    }
+    out
+}
+
+/// Normalized cross-correlation of `a(x - dx, y - dy)` and `b(x, y)` over their overlap region,
+/// optionally masking out clipped dark/bright pixels (`<= 3` or `>= 252`) in either raw frame.
+/// Returns `Some((ncc, valid_pixel_count))`, or `None` if too few valid pixels remain or signal
+/// variance is negligible.
+fn ncc_shifted_opt(
+    a: &[f32; THUMB_PIXELS],
+    b: &[f32; THUMB_PIXELS],
+    raw_mask: Option<(&[u8; THUMB_PIXELS], &[u8; THUMB_PIXELS])>,
+    dx: i32,
+    dy: i32,
+    min_pixels: usize,
+) -> Option<(f32, usize)> {
     let dim = THUMB_DIM as i32;
-    let (mut sa, mut sb, mut saa, mut sbb, mut sab, mut n) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+    let (mut sa, mut sb, mut saa, mut sbb, mut sab, mut n) = (0f64, 0f64, 0f64, 0f64, 0f64, 0usize);
 
     let y_start = dy.max(0);
     let y_end = (dim + dy).min(dim);
@@ -72,31 +133,40 @@ fn ncc_shifted(a: &[f32; THUMB_PIXELS], b: &[f32; THUMB_PIXELS], dx: i32, dy: i3
         let row_a = ((y - dy) as usize) * THUMB_DIM;
         let row_b = (y as usize) * THUMB_DIM;
         for x in x_start..x_end {
-            let va = f64::from(a[row_a + (x - dx) as usize]);
-            let vb = f64::from(b[row_b + x as usize]);
+            let ia = row_a + (x - dx) as usize;
+            let ib = row_b + x as usize;
+            if let Some((ra, rb)) = raw_mask {
+                let pa = ra[ia];
+                let pb = rb[ib];
+                if pa <= 3 || pa >= 252 || pb <= 3 || pb >= 252 {
+                    continue;
+                }
+            }
+            let va = f64::from(a[ia]);
+            let vb = f64::from(b[ib]);
             sa += va;
             sb += vb;
             saa += va * va;
             sbb += vb * vb;
             sab += va * vb;
-            n += 1.0;
+            n += 1;
         }
     }
 
-    if n < (THUMB_PIXELS / 4) as f64 {
-        return 0.0;
+    if n < min_pixels {
+        return None;
     }
-    let mean_a = sa / n;
-    let mean_b = sb / n;
-    let cov = sab / n - mean_a * mean_b;
-    let var_a = (saa / n - mean_a * mean_a).max(0.0);
-    let var_b = (sbb / n - mean_b * mean_b).max(0.0);
+    let nf = n as f64;
+    let mean_a = sa / nf;
+    let mean_b = sb / nf;
+    let cov = sab / nf - mean_a * mean_b;
+    let var_a = (saa / nf - mean_a * mean_a).max(0.0);
+    let var_b = (sbb / nf - mean_b * mean_b).max(0.0);
     let denom = (var_a * var_b).sqrt();
-    if denom <= 1e-9 || !denom.is_finite() {
-        0.0
-    } else {
-        ((cov / denom) as f32).clamp(-1.0, 1.0)
+    if denom <= 1e-6 || !denom.is_finite() {
+        return None;
     }
+    Some((((cov / denom) as f32).clamp(-1.0, 1.0), n))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -105,33 +175,163 @@ pub struct VisualMatch {
     pub shift: (f32, f32),
 }
 
+/// Evaluates combined luma + local-structure correlation at translation `(dx, dy)`.
+/// Returns combined distance in `[0, 1]` (lower = more similar).
+fn score_shift(
+    luma_a: &[f32; THUMB_PIXELS],
+    luma_b: &[f32; THUMB_PIXELS],
+    hp_a: &[f32; THUMB_PIXELS],
+    hp_b: &[f32; THUMB_PIXELS],
+    raw_mask: Option<(&[u8; THUMB_PIXELS], &[u8; THUMB_PIXELS])>,
+    dx: i32,
+    dy: i32,
+) -> Option<f32> {
+    let min_px = if raw_mask.is_some() {
+        // Extreme +4/-4 EV HDR frames can clip 90%+ of the image; ~3% unclipped overlap (~128 px)
+        // is still plenty for accurate log-luminance alignment on the surviving shadow/highlight band.
+        THUMB_PIXELS / 32
+    } else {
+        THUMB_PIXELS / 4
+    };
+    let (ncc_luma, valid_n) = ncc_shifted_opt(luma_a, luma_b, raw_mask, dx, dy, min_px)?;
+    let ncc_hp = ncc_shifted_opt(hp_a, hp_b, raw_mask, dx, dy, min_px).map(|(v, _)| v);
+
+    let d_luma = (1.0 - ncc_luma).clamp(0.0, 1.0);
+    let dist = match ncc_hp {
+        // Heavily clipped HDR pair (< 33% unclipped): lean on log-luma which has zero halo bleed
+        // from adjacent clipped pixels.
+        Some(hp) if raw_mask.is_some() && valid_n < THUMB_PIXELS / 3 => {
+            0.80 * d_luma + 0.20 * (1.0 - hp).clamp(0.0, 1.0)
+        }
+        // Moderate HDR pair: balanced log-luma + structural high-pass.
+        Some(hp) if raw_mask.is_some() => 0.50 * d_luma + 0.50 * (1.0 - hp).clamp(0.0, 1.0),
+        // Normal pair: weight high-pass structure strongly (0.75) so global sky/ground gradients
+        // cannot merge unrelated subjects.
+        Some(hp) => 0.25 * d_luma + 0.75 * (1.0 - hp).clamp(0.0, 1.0),
+        // Flat/minimalist scenes with near-zero local texture gracefully fall back to luma NCC
+        None => d_luma,
+    };
+    Some(dist.clamp(0.0, 1.0))
+}
+
 pub fn visual_distance(
     a: &[u8; THUMB_PIXELS],
     b: &[u8; THUMB_PIXELS],
-    equalize: bool,
+    exposure_shift: bool,
     max_shift: f32,
     cached_spec_a: Option<&[C32; THUMB_PIXELS]>,
     cached_spec_b: Option<&[C32; THUMB_PIXELS]>,
 ) -> VisualMatch {
-    let fa_grid = to_f32_grid(a, equalize);
-    let fb_grid = to_f32_grid(b, equalize);
+    let max_shift_px =
+        ((max_shift * (THUMB_DIM as f32)).round() as i32).clamp(0, (THUMB_DIM / 2) as i32);
 
-    let (dx, dy) = if !equalize && let (Some(sa), Some(sb)) = (cached_spec_a, cached_spec_b) {
-        phase_shift_from_spectra(sa, sb)
+    let luma_a = to_luma_grid(a, exposure_shift);
+    let luma_b = to_luma_grid(b, exposure_shift);
+    let hp_a = high_pass_9x9(&luma_a);
+    let hp_b = high_pass_9x9(&luma_b);
+
+    let candidates = if !exposure_shift && let (Some(sa), Some(sb)) = (cached_spec_a, cached_spec_b)
+    {
+        phase_shift_candidates(sa, sb, max_shift_px, 3)
     } else {
-        let sa = windowed_spectrum_64(&fa_grid);
-        let sb = windowed_spectrum_64(&fb_grid);
-        phase_shift_from_spectra(&sa, &sb)
+        let sa = windowed_spectrum_64(&hp_a);
+        let sb = windowed_spectrum_64(&hp_b);
+        phase_shift_candidates(&sa, &sb, max_shift_px, 3)
     };
 
-    let shift = (dx as f32 / THUMB_DIM as f32, dy as f32 / THUMB_DIM as f32);
-    if shift.0.abs().max(shift.1.abs()) > max_shift {
-        return VisualMatch { dist: 1.0, shift };
+    let raw_mask = exposure_shift.then_some((a, b));
+
+    let mut best_dist = 1.0f32;
+    let mut best_shift = (0i32, 0i32);
+    let mut any_valid = false;
+
+    for &(dx, dy) in &candidates {
+        if let Some(d) = score_shift(&luma_a, &luma_b, &hp_a, &hp_b, raw_mask, dx, dy) {
+            any_valid = true;
+            if d < best_dist {
+                best_dist = d;
+                best_shift = (dx, dy);
+            }
+        }
     }
-    let ncc = ncc_shifted(&fa_grid, &fb_grid, dx, dy);
+
+    // Extreme exposure gap where clipped mask left < 8% valid pixels: fall back to histogram-equalized NCC
+    if exposure_shift && !any_valid {
+        let eq_a = to_equalized_grid(a);
+        let eq_b = to_equalized_grid(b);
+        let eq_hp_a = high_pass_9x9(&eq_a);
+        let eq_hp_b = high_pass_9x9(&eq_b);
+        for &(dx, dy) in &candidates {
+            if let Some(d) = score_shift(&eq_a, &eq_b, &eq_hp_a, &eq_hp_b, None, dx, dy)
+                && d < best_dist
+            {
+                best_dist = d;
+                best_shift = (dx, dy);
+            }
+        }
+        let (cx, cy) = best_shift;
+        for oy in -2i32..=2 {
+            let ny = cy + oy;
+            if ny.abs() > max_shift_px {
+                continue;
+            }
+            for ox in -2i32..=2 {
+                if ox == 0 && oy == 0 {
+                    continue;
+                }
+                let nx = cx + ox;
+                if nx.abs() > max_shift_px {
+                    continue;
+                }
+                if let Some(d) = score_shift(&eq_a, &eq_b, &eq_hp_a, &eq_hp_b, None, nx, ny)
+                    && d < best_dist
+                {
+                    best_dist = d;
+                    best_shift = (nx, ny);
+                }
+            }
+        }
+        return VisualMatch {
+            dist: best_dist,
+            shift: (
+                best_shift.0 as f32 / THUMB_DIM as f32,
+                best_shift.1 as f32 / THUMB_DIM as f32,
+            ),
+        };
+    }
+
+    // Local refinement around the winning candidate (±2 px for exposure-shifted/HDR frames where
+    // heavy clipping can perturb FFT peak location; ±1 px for normal frames).
+    let (cx, cy) = best_shift;
+    let refine_r = if exposure_shift { 2 } else { 1 };
+    for oy in -refine_r..=refine_r {
+        let ny = cy + oy;
+        if ny.abs() > max_shift_px {
+            continue;
+        }
+        for ox in -refine_r..=refine_r {
+            if ox == 0 && oy == 0 {
+                continue;
+            }
+            let nx = cx + ox;
+            if nx.abs() > max_shift_px {
+                continue;
+            }
+            if let Some(d) = score_shift(&luma_a, &luma_b, &hp_a, &hp_b, raw_mask, nx, ny)
+                && d < best_dist
+            {
+                best_dist = d;
+                best_shift = (nx, ny);
+            }
+        }
+    }
+
     VisualMatch {
-        dist: (1.0 - ncc).clamp(0.0, 1.0),
-        shift,
+        dist: best_dist,
+        shift: (
+            best_shift.0 as f32 / THUMB_DIM as f32,
+            best_shift.1 as f32 / THUMB_DIM as f32,
+        ),
     }
 }
 
@@ -157,8 +357,9 @@ impl DistCache {
 
     fn ensure_spectrum(&mut self, idx: usize, thumb: &[u8; THUMB_PIXELS]) {
         self.spectra.entry(idx).or_insert_with(|| {
-            let grid = to_f32_grid(thumb, false);
-            windowed_spectrum_64(&grid)
+            let luma = to_luma_grid(thumb, false);
+            let hp = high_pass_9x9(&luma);
+            windowed_spectrum_64(&hp)
         });
     }
 
@@ -186,15 +387,16 @@ impl DistCache {
             return fallback;
         };
 
-        let exposure_shift = a
-            .cap
-            .relative_ev_diff(&b.cap)
-            .is_some_and(|d| d.abs() >= 0.3);
+        let exposure_shift = a.cap.is_auto_bracket()
+            || b.cap.is_auto_bracket()
+            || a.cap
+                .relative_ev_diff(&b.cap)
+                .is_some_and(|d| d.abs() >= 0.3);
         let mixed_sources = fa.source != fb.source
             && (fa.source == FeatureSource::Thumbnail || fb.source == FeatureSource::Thumbnail);
-        let equalize = exposure_shift || mixed_sources;
+        let use_exposure_mode = exposure_shift || mixed_sources;
 
-        let vis = if equalize {
+        let vis = if use_exposure_mode {
             visual_distance(&fa.thumb, &fb.thumb, true, cfg.max_shift, None, None)
         } else {
             self.ensure_spectrum(key.0, &fa.thumb);
@@ -207,7 +409,7 @@ impl DistCache {
         let p = PairContent {
             visual: vis.dist,
             color: hist_dist(&fa.hist, &fb.hist),
-            ignore_color: equalize,
+            ignore_color: use_exposure_mode,
             shift: vis.shift,
         };
         self.pairs.insert(key, p);
@@ -237,8 +439,29 @@ pub fn gap_s(a: &CaptureInfo, b: &CaptureInfo) -> f32 {
     dt - a.exposure_s.unwrap_or(0.0)
 }
 
+/// Gently concave time penalty in `[0, 1]` so moderate pauses (e.g. 5-10s re-composing)
+/// don't artificially split visually identical shots while still preferring rapid bursts.
 pub fn time_term(a: &CaptureInfo, b: &CaptureInfo, cfg: &SeriesConfig) -> f32 {
-    (gap_s(a, b).max(0.0) / cfg.max_gap_s.max(0.1)).clamp(0.0, 1.0)
+    let norm = (gap_s(a, b).max(0.0) / cfg.max_gap_s.max(0.1)).clamp(0.0, 1.0);
+    norm.powf(0.75)
+}
+
+/// Returns `true` if two items cannot physically belong to the same continuous series
+/// (orientation flip between landscape & portrait, or a large >25% zoom jump).
+pub fn hard_settings_veto(a: &SeriesItem, b: &SeriesItem) -> bool {
+    if let (Some(fa), Some(fb)) = (a.feat.as_deref(), b.feat.as_deref())
+        && fa.portrait != fb.portrait
+    {
+        return true;
+    }
+    if let (Some(x), Some(y)) = (a.cap.focal_mm, b.cap.focal_mm)
+        && x > 0.0
+        && y > 0.0
+        && ((x - y).abs() / x.max(y)) > 0.25
+    {
+        return true;
+    }
+    false
 }
 
 pub fn settings_term(a: &SeriesItem, b: &SeriesItem) -> f32 {

@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 use std::ops::Range;
 
 use super::config::SeriesConfig;
-use super::distance::{DistCache, SeriesItem, gap_s, settings_term, time_term};
+use super::distance::{DistCache, SeriesItem, gap_s, hard_settings_veto, settings_term, time_term};
 
 /// Reason why a series ends at its right boundary (used for Filmstrip tooltips).
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -137,7 +137,9 @@ fn sample_members(members: &[usize], m: usize, from_end: bool) -> Vec<usize> {
     s
 }
 
-/// Average linkage across evenly sampled pairs plus boundary terms (time & camera settings).
+/// Average linkage across evenly sampled pairs plus boundary terms (time & camera settings),
+/// guarded by physical veto gates (orientation flip, >25% zoom jump, AutoBracket mode transition,
+/// and visual mismatch ceiling) plus boundary-aware linkage for wide-EV HDR brackets.
 fn linkage(
     items: &[SeriesItem],
     left_members: &[usize],
@@ -154,9 +156,43 @@ fn linkage(
         return None;
     }
 
+    // Physical veto: never merge orientation flips or large zoom jumps into the same series
+    if hard_settings_veto(&items[last], &items[first]) {
+        return None;
+    }
+
+    // Separate explicit camera AutoBracket bursts from immediately adjacent non-bracketed shots
+    let left_mode = items[last].cap.exposure_mode;
+    let right_mode = items[first].cap.exposure_mode;
+    if let (Some(lm), Some(rm)) = (left_mode, right_mode)
+        && (items[last].cap.is_auto_bracket() != items[first].cap.is_auto_bracket())
+        && lm != rm
+    {
+        return None;
+    }
+
+    let boundary = cache.pair(items, last, first, cfg);
+    let boundary_shift = boundary.shift.0.abs().max(boundary.shift.1.abs());
+    let both_aeb = items[last].cap.is_auto_bracket() && items[first].cap.is_auto_bracket();
+    let is_hdr_link = items[last].cap.same_lens_settings(&items[first].cap)
+        && boundary_shift <= 0.10
+        && (both_aeb
+            || items[last]
+                .cap
+                .relative_ev_diff(&items[first].cap)
+                .is_some_and(|d| d.abs() >= 0.6));
+
+    // Visual veto: prevent time=0 + settings=0 from subsidizing genuinely unrelated objects
+    let visual_veto = if is_hdr_link { 0.68 } else { 0.48 };
+    if boundary.visual > visual_veto {
+        return None;
+    }
+
     let sa = sample_members(left_members, cfg.linkage_sample.max(1), true);
     let sb = sample_members(right_members, cfg.linkage_sample.max(1), false);
-    let mut sum = 0.0f32;
+    let mut sum_content = 0.0f32;
+    let mut sum_visual = 0.0f32;
+    let mut min_content = f32::INFINITY;
     let mut pairs = 0u32;
     for &i in &sa {
         if items[i].feat.is_none() {
@@ -166,7 +202,13 @@ fn linkage(
             if items[j].feat.is_none() {
                 continue;
             }
-            sum += cache.content(items, i, j, cfg);
+            let p = cache.pair(items, i, j, cfg);
+            let c = cache.content(items, i, j, cfg);
+            sum_content += c;
+            sum_visual += p.visual;
+            if c < min_content {
+                min_content = c;
+            }
             pairs += 1;
         }
     }
@@ -174,7 +216,20 @@ fn linkage(
         return None;
     }
 
-    let content = sum / (pairs as f32);
+    let avg_visual = sum_visual / (pairs as f32);
+    if !is_hdr_link && avg_visual > 0.52 {
+        return None;
+    }
+
+    // For HDR exposure brackets (e.g. 5-shot -4..+4 EV), extreme end pairs can have minimal
+    // overlapping dynamic range; lean on the adjacent boundary pair so valid brackets stay whole.
+    let content = if is_hdr_link {
+        let boundary_content = cache.content(items, last, first, cfg);
+        0.70 * boundary_content + 0.30 * min_content.min(boundary_content)
+    } else {
+        sum_content / (pairs as f32)
+    };
+
     let w = &cfg.weights;
     let h = (w.visual + w.color) * content
         + w.time * time_term(&items[last].cap, &items[first].cap, cfg)

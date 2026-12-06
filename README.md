@@ -92,8 +92,9 @@ npm run build
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
-# Security & dependency audit (npm audit + RustSec cargo-audit)
-npm run audit:deps
+# Security & dependency checks
+npm run audit:deps                             # npm audit + RustSec cargo-audit
+npm run check:deps                             # 14-day cooldown, eligible updates, Tauri parity, yanks & OSV.dev
 
 # Release builds incl. checks & SHA-256 checksums (output in release-artifacts/v<version>/)
 npm run release:linux                          # AppImage + .deb + .rpm + portable .tar.gz
@@ -102,8 +103,11 @@ npm run release:macos                          # Universal (.dmg + .app.zip, run
 npm run release:macos -- --arch arm64          # Apple Silicon only (faster local build)
 ```
 
+For signed & notarized macOS releases, `scripts/build-release-macos.sh` recognizes the standard Tauri v2 environment variables (`APPLE_SIGNING_IDENTITY`, plus `APPLE_API_KEY`/`APPLE_API_ISSUER`/`APPLE_API_KEY_PATH` or `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`; pass `--require-signed` to fail if no signing identity is set). All release scripts support `--help`, `--skip-checks`, and `--strict-audit`.
+
 ### Dependency & Security Policy
 - New dependencies are only adopted once they have a **minimum release age of 14 days** (except for critical security fixes), e.g. `npm install --save-exact --before="$(date -u -d '14 days ago' +%Y-%m-%d)" <package>`.
+- Check eligible updates, cooldown compliance, Tauri Rust/JS parity, yanked crates, and live OSV.dev advisories with `npm run check:deps` (supports `--all-npm`, `--strict`, `--json`, and `--cooldown-days N`).
 - Regular security audits run via `npm run audit:deps` 
   - `npm audit` + `cargo audit` against RustSec
   - install `cargo-audit` once with `cargo install cargo-audit --locked`.
