@@ -1,10 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   isImmichPath,
+  pathsEqual,
+  type ImageFlag,
   type RecentFolder,
   type SeriesDto,
   type SeriesFilter,
   type Shot,
+  type SidecarSummary,
   type StatusFilter,
   type UiTheme,
 } from "../types/gallery";
@@ -97,6 +100,18 @@ export function getVisibleFromState(
   return filterShots(s.shots, s.statusFilter, s.minRating, s.colorFilter, s.editedOnly, sf, ctx);
 }
 
+export function mergePairSummaries(
+  raw?: SidecarSummary | null,
+  jpg?: SidecarSummary | null,
+): SidecarSummary {
+  return {
+    flag: raw?.flag ?? jpg?.flag ?? null,
+    rating: (raw?.rating ?? 0) > 0 ? (raw?.rating ?? 0) : (jpg?.rating ?? 0),
+    colorLabel: raw?.colorLabel ?? jpg?.colorLabel ?? null,
+    hasEdits: Boolean(raw?.hasEdits || jpg?.hasEdits),
+  };
+}
+
 export function targetPathsForShot(shot: Shot, syncJpg: boolean): string[] {
   // RapidRAW reads/writes Immich "rapidraw" metadata strictly on the primary (RAW) asset
   if (isImmichPath(shot.primaryPath)) {
@@ -108,11 +123,166 @@ export function targetPathsForShot(shot: Shot, syncJpg: boolean): string[] {
   return [shot.primaryPath];
 }
 
-export function resolveActiveTargetIds(state: GalleryState): string[] {
-  if (state.layout === "grid" && state.selectedIds.length > 1) {
-    return state.selectedIds;
+export function targetPathsForMutation(
+  shot: Shot,
+  syncJpg: boolean,
+  kind: "flag" | "rating" | "color",
+  nextValues: { flag?: ImageFlag | null; rating?: number; colorLabel?: string | null },
+): string[] {
+  const paths = targetPathsForShot(shot, syncJpg);
+  const isClearing =
+    (kind === "flag" && (nextValues.flag ?? null) === null) ||
+    (kind === "rating" && (nextValues.rating ?? 0) === 0) ||
+    (kind === "color" && (nextValues.colorLabel ?? null) === null);
+
+  if (isClearing && shot.isPair && shot.jpgFile) {
+    const jpgPath = shot.jpgFile.path;
+    const alreadyIncluded = paths.some((p) => pathsEqual(p, jpgPath));
+    if (!alreadyIncluded) {
+      const jpgSummary = shot.jpgSummary;
+      const jpgHasField =
+        kind === "flag"
+          ? jpgSummary
+            ? jpgSummary.flag !== null
+            : !isImmichPath(shot.primaryPath)
+          : kind === "rating"
+            ? jpgSummary
+              ? jpgSummary.rating > 0
+              : !isImmichPath(shot.primaryPath)
+            : jpgSummary
+              ? jpgSummary.colorLabel !== null
+              : !isImmichPath(shot.primaryPath);
+      if (jpgHasField) {
+        return [...paths, jpgPath];
+      }
+    }
   }
-  return state.activeId ? [state.activeId] : [];
+
+  return paths;
+}
+
+export function resolveActiveTargetIds(state: GalleryState): string[] {
+  const visible = getVisibleFromState(state);
+  const visibleIds = new Set(visible.map((s) => s.id));
+  if (state.layout === "grid" && state.selectedIds.length > 1) {
+    const filtered = state.selectedIds.filter((id) => visibleIds.has(id));
+    if (filtered.length > 0) return filtered;
+  }
+  return state.activeId && visibleIds.has(state.activeId) ? [state.activeId] : [];
+}
+
+export interface ReconcileAlbumRemovalResult {
+  shots: Shot[];
+  idReplacements: Map<string, string>;
+  removedIds: Set<string>;
+}
+
+/**
+ * Reconciles shots after an Immich album removal where paired RAW+JPG assets may have been
+ * partially removed (e.g., RAW succeeded while JPG failed with no_permission, or vice versa) (RS-039, RS-040).
+ */
+export function reconcileShotsAfterAlbumRemoval(
+  shots: Shot[],
+  succeededPaths: string[],
+): ReconcileAlbumRemovalResult {
+  const idReplacements = new Map<string, string>();
+  const removedIds = new Set<string>();
+  if (succeededPaths.length === 0) {
+    return { shots, idReplacements, removedIds };
+  }
+
+  const succeededSet = new Set(succeededPaths);
+  const isSucceeded = (path: string) =>
+    succeededSet.has(path) || succeededPaths.some((sp) => pathsEqual(sp, path));
+  const emptySummary: SidecarSummary = {
+    flag: null,
+    rating: 0,
+    colorLabel: null,
+    hasEdits: false,
+  };
+
+  const nextShots: Shot[] = [];
+  for (const shot of shots) {
+    if (shot.isPair && shot.rawFile && shot.jpgFile) {
+      const rawRemoved = isSucceeded(shot.rawFile.path);
+      const jpgRemoved = isSucceeded(shot.jpgFile.path);
+      if (rawRemoved && jpgRemoved) {
+        removedIds.add(shot.id);
+      } else if (jpgRemoved && !rawRemoved) {
+        const rawSum = shot.rawSummary ?? emptySummary;
+        nextShots.push({
+          ...shot,
+          id: shot.rawFile.path,
+          displayName: shot.rawFile.fileName,
+          stem: shot.rawFile.stem,
+          primaryPath: shot.rawFile.path,
+          previewPath: shot.rawFile.path,
+          jpgFile: null,
+          isPair: false,
+          sizeBytes: shot.rawFile.sizeBytes,
+          modifiedMs: shot.rawFile.modifiedMs,
+          jpgSummary: null,
+          flag: rawSum.flag,
+          rating: rawSum.rating,
+          colorLabel: rawSum.colorLabel,
+          hasEdits: rawSum.hasEdits,
+        });
+        idReplacements.set(shot.id, shot.rawFile.path);
+      } else if (rawRemoved && !jpgRemoved) {
+        const jpgSum = shot.jpgSummary ?? emptySummary;
+        nextShots.push({
+          ...shot,
+          id: shot.jpgFile.path,
+          displayName: shot.jpgFile.fileName,
+          stem: shot.jpgFile.stem,
+          primaryPath: shot.jpgFile.path,
+          previewPath: shot.jpgFile.path,
+          rawFile: null,
+          isPair: false,
+          sizeBytes: shot.jpgFile.sizeBytes,
+          modifiedMs: shot.jpgFile.modifiedMs,
+          rawSummary: null,
+          flag: jpgSum.flag,
+          rating: jpgSum.rating,
+          colorLabel: jpgSum.colorLabel,
+          hasEdits: jpgSum.hasEdits,
+        });
+        idReplacements.set(shot.id, shot.jpgFile.path);
+      } else {
+        nextShots.push(shot);
+      }
+    } else if (isSucceeded(shot.primaryPath)) {
+      removedIds.add(shot.id);
+    } else {
+      nextShots.push(shot);
+    }
+  }
+
+  return { shots: nextShots, idReplacements, removedIds };
+}
+
+/** Keeps `activeId` and `selectedIds` strictly within the currently visible filtered shots (RS-017). */
+export function reconcileSelectionToVisible(
+  visible: Shot[],
+  activeId: string | null,
+  selectedIds: string[],
+  fallbackIndex = 0,
+): { activeId: string | null; selectedIds: string[]; compareSecondId: string | null } {
+  const visibleIds = new Set(visible.map((s) => s.id));
+  const activeStillVisible = activeId !== null && visibleIds.has(activeId);
+  const nextActive = activeStillVisible
+    ? activeId
+    : visible.length > 0
+      ? visible[Math.min(Math.max(0, fallbackIndex), visible.length - 1)].id
+      : null;
+  const survivingSelection = selectedIds.filter((id) => visibleIds.has(id));
+  const nextSelected =
+    survivingSelection.length > 0 ? survivingSelection : nextActive ? [nextActive] : [];
+  return {
+    activeId: nextActive,
+    selectedIds: nextSelected,
+    compareSecondId: pickCompareSecond(visible, nextActive),
+  };
 }
 
 export function pickCompareSecond(visible: Shot[], activeId: string | null): string | null {
@@ -129,6 +299,15 @@ export function enqueueSidecarWrite<T>(task: () => Promise<T>): Promise<T> {
   const next = sidecarWriteChain.then(task, task);
   sidecarWriteChain = next.catch(() => {});
   return next;
+}
+
+/** Resolves once all currently queued sidecar writes (including any enqueued during flush) have settled (RS-013, RS-047). */
+export async function flushSidecarQueue(): Promise<void> {
+  while (true) {
+    const current = sidecarWriteChain;
+    await current.catch(() => {});
+    if (sidecarWriteChain === current) break;
+  }
 }
 
 let prefetchTimer: ReturnType<typeof setTimeout> | null = null;

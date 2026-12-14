@@ -18,13 +18,61 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useGalleryStore, useVisibleShots } from "../store/useGalleryStore";
-import { resolveSeriesForShot, useSeriesStore } from "../store/useSeriesStore";
+import { resolveAllSeriesForShot, useSeriesStore } from "../store/useSeriesStore";
 import { useProgressiveImage } from "../hooks/useProgressiveImage";
 import { useT } from "../i18n";
 import { renderInspectionOverlay } from "../utils/inspectionOverlay";
 import { formatEvOffset, getSeriesStyle } from "../utils/seriesStyle";
 import { LoupeToolbar } from "./LoupeToolbar";
-import { colorDotClass, formatBytes, mediaUrl, type Shot } from "../types/gallery";
+import {
+  colorDotClass,
+  formatBytes,
+  mediaUrl,
+  type SeriesKind,
+  type Shot,
+} from "../types/gallery";
+
+const LOUPE_KEY_PAN_STEP = 80;
+
+/** Computes the true native-pixel-to-rendered-fit scale ratio (exact 1:1 pixel mapping). */
+export function computeActualOneToOneScale(
+  naturalWidth: number,
+  fitWidth: number,
+  fallback = 2.2,
+): number {
+  if (
+    !Number.isFinite(naturalWidth) ||
+    naturalWidth <= 0 ||
+    !Number.isFinite(fitWidth) ||
+    fitWidth <= 0
+  ) {
+    return fallback;
+  }
+  return naturalWidth / fitWidth;
+}
+
+/**
+ * Computes the target CSS scale when toggling zoom from fit view.
+ * Uses exact 1:1 scale within (1.05, 16]; clamps extreme ratios and ensures
+ * zoom-in still enlarges images already displayed at or beyond 1:1.
+ */
+export function computeZoomToggleScale(actualOneToOneScale: number): number {
+  if (!Number.isFinite(actualOneToOneScale) || actualOneToOneScale <= 0) {
+    return 2;
+  }
+  if (actualOneToOneScale >= 1.05) {
+    return Math.min(16, actualOneToOneScale);
+  }
+  return Math.max(2, actualOneToOneScale);
+}
+
+/** Computes the displayed zoom percentage relative to the true 1:1 native pixel ratio. */
+export function computeZoomPercentage(scale: number, actualOneToOneScale: number): number {
+  if (!Number.isFinite(actualOneToOneScale) || actualOneToOneScale <= 0) {
+    return Math.round(scale * 100);
+  }
+  return Math.round((scale / actualOneToOneScale) * 100);
+}
 
 export function LoupeView() {
   const t = useT();
@@ -42,7 +90,7 @@ export function LoupeView() {
   const seriesEnabled = useGalleryStore((s) => s.settings.seriesEnabled ?? true);
 
   const byId = useSeriesStore((s) => s.byId);
-  const byPath = useSeriesStore((s) => s.byPath);
+  const membershipsByPath = useSeriesStore((s) => s.membershipsByPath);
   const dismissedIds = useSeriesStore((s) => s.dismissedIds);
   const confirmSeries = useSeriesStore((s) => s.confirmSeries);
   const dismissSuggestion = useSeriesStore((s) => s.dismissSuggestion);
@@ -54,9 +102,10 @@ export function LoupeView() {
   const activeIdx = visible.findIndex((s) => s.id === activeId);
   const shot = activeIdx >= 0 ? visible[activeIdx] : null;
   const hasShot = shot !== null;
-  const activeSeriesInfo = seriesEnabled
-    ? resolveSeriesForShot(shot, byId, byPath, dismissedIds)
-    : null;
+  const allSeriesInfos = seriesEnabled
+    ? resolveAllSeriesForShot(shot, byId, membershipsByPath, dismissedIds)
+    : [];
+  const activeSeriesInfo = allSeriesInfos[0] ?? null;
   const activeSeriesMembers = activeSeriesInfo?.series.members ?? null;
 
   const seriesMemberShots = useMemo(() => {
@@ -82,18 +131,30 @@ export function LoupeView() {
   const [scale, setScale] = useState(1);
   const [oneToOneScale, setOneToOneScale] = useState(2.2);
   const oneToOneScaleRef = useRef(2.2);
+  const scaleRef = useRef(1);
+  const panRef = useRef({ x: 0, y: 0 });
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0, moved: false });
   const [imgLoadedKey, setImgLoadedKey] = useState<string>("");
 
-  const { isReady: fullPreviewReady, error: imgError } = useProgressiveImage({
+  scaleRef.current = scale;
+  panRef.current = pan;
+
+  const { isReady: fullPreviewReady, error: previewError } = useProgressiveImage({
     path: shot?.previewPath ?? null,
     targetKind: "preview",
     rapidScrubDelayMs: 75,
     maxRetries: 2,
     crossOrigin: "anonymous",
   });
+  const [failedStripPath, setFailedStripPath] = useState<string | null>(null);
+  const stripError = Boolean(shot?.previewPath && failedStripPath === shot.previewPath);
+
+  // Reset strip fallback error whenever the active shot's preview path changes
+  useEffect(() => {
+    setFailedStripPath(null);
+  }, [shot?.previewPath]);
 
   // Measure available stage area once while mounted (no teardown/recreation on every shot change)
   useEffect(() => {
@@ -117,7 +178,7 @@ export function LoupeView() {
       setScale(1);
       setPan({ x: 0, y: 0 });
     } else {
-      setScale((cur) => (cur <= 1.05 ? oneToOneScaleRef.current : cur));
+      setScale((cur) => (cur <= 1.05 ? computeZoomToggleScale(oneToOneScaleRef.current) : cur));
     }
   }, [zoomed]);
 
@@ -126,6 +187,53 @@ export function LoupeView() {
     setScale(1);
     setPan({ x: 0, y: 0 });
   }, [shot?.id]);
+
+  // Recompute true 1:1 ratio when stage dimensions change after load
+  useEffect(() => {
+    const img = imgRef.current;
+    if (!img || !imgLoadedKey || img.naturalWidth <= 0 || img.clientWidth <= 0) return;
+    const actual = computeActualOneToOneScale(img.naturalWidth, img.clientWidth);
+    oneToOneScaleRef.current = actual;
+    setOneToOneScale(actual);
+  }, [stageBox?.w, stageBox?.h, imgLoadedKey]);
+
+  // Keyboard panning inside the focused zoomed stage (native listener stops window shortcuts)
+  useEffect(() => {
+    if (!hasShot) return;
+    const el = containerRef.current;
+    if (!el) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target !== el || e.ctrlKey || e.metaKey || e.altKey) return;
+      const curScale = scaleRef.current;
+      if (curScale <= 1.02) return;
+
+      const step = e.shiftKey ? LOUPE_KEY_PAN_STEP * 2 : LOUPE_KEY_PAN_STEP;
+      const curPan = panRef.current;
+      let nextPan: { x: number; y: number } | null = null;
+      if (e.key === "ArrowLeft") nextPan = { x: curPan.x + step, y: curPan.y };
+      else if (e.key === "ArrowRight") nextPan = { x: curPan.x - step, y: curPan.y };
+      else if (e.key === "ArrowUp") nextPan = { x: curPan.x, y: curPan.y + step };
+      else if (e.key === "ArrowDown") nextPan = { x: curPan.x, y: curPan.y - step };
+      else if (e.key === "Home") nextPan = { x: 0, y: 0 };
+
+      if (!nextPan) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const img = imgRef.current;
+      if (!img) {
+        setPan(nextPan);
+        return;
+      }
+      const maxX = Math.max(0, (img.clientWidth * curScale - el.clientWidth) / 2 + 80);
+      const maxY = Math.max(0, (img.clientHeight * curScale - el.clientHeight) / 2 + 80);
+      setPan({
+        x: Math.max(-maxX, Math.min(maxX, nextPan.x)),
+        y: Math.max(-maxY, Math.min(maxY, nextPan.y)),
+      });
+    };
+    el.addEventListener("keydown", onKeyDown);
+    return () => el.removeEventListener("keydown", onKeyDown);
+  }, [hasShot]);
 
   // Recompute Clipping / Focus-Peaking overlay via rAF with a reused offscreen sample canvas
   useEffect(() => {
@@ -151,11 +259,9 @@ export function LoupeView() {
   const handleImgLoad = () => {
     const img = imgRef.current;
     if (!img || !shot) return;
-    const baseW = img.clientWidth || 1;
-    const exact1to1 = img.naturalWidth > 0 ? img.naturalWidth / baseW : 2.2;
-    const clamped = Math.max(1.5, Math.min(6, exact1to1));
-    oneToOneScaleRef.current = clamped;
-    setOneToOneScale(clamped);
+    const actual = computeActualOneToOneScale(img.naturalWidth, img.clientWidth);
+    oneToOneScaleRef.current = actual;
+    setOneToOneScale(actual);
     setImgLoadedKey(`${shot.previewPath}::${img.naturalWidth}x${img.naturalHeight}`);
   };
 
@@ -168,7 +274,8 @@ export function LoupeView() {
   }
 
   const isZoomed = scale > 1.02;
-  const maxScale = Math.max(4, oneToOneScale * 2);
+  const zoomToggleTarget = computeZoomToggleScale(oneToOneScale);
+  const maxScale = Math.max(4, oneToOneScale * 2, zoomToggleTarget * 2);
 
   const clampPan = (nx: number, ny: number, targetScale: number) => {
     const img = imgRef.current;
@@ -241,7 +348,7 @@ export function LoupeView() {
       const rect = containerRef.current.getBoundingClientRect();
       const cx = e.clientX - rect.left - rect.width / 2;
       const cy = e.clientY - rect.top - rect.height / 2;
-      const targetScale = oneToOneScale;
+      const targetScale = computeZoomToggleScale(oneToOneScale);
       setScale(targetScale);
       setPan(clampPan(-cx * (targetScale - 1), -cy * (targetScale - 1), targetScale));
       setZoomed(true);
@@ -266,7 +373,7 @@ export function LoupeView() {
     ? `${shot.rawFile?.ext ?? "RAW"}+${shot.jpgFile?.ext ?? "JPG"}`
     : (shot.rawFile?.ext ?? shot.jpgFile?.ext ?? "");
   const dotCls = colorDotClass(shot.colorLabel);
-  const actualZoomPct = Math.round((scale / Math.max(0.01, oneToOneScale)) * 100);
+  const actualZoomPct = computeZoomPercentage(scale, oneToOneScale);
 
   const imgEl = imgRef.current;
   const contEl = containerRef.current;
@@ -291,17 +398,24 @@ export function LoupeView() {
       {/* Main image stage (always neutral dark #121214 for accurate photo evaluation) */}
       <div
         ref={containerRef}
+        tabIndex={0}
+        role="region"
+        aria-label={
+          isZoomed
+            ? `${shot.displayName} — arrow keys to pan, Home to center`
+            : shot.displayName
+        }
         onWheel={handleWheel}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
         onClick={handleImageClick}
-        className={`relative flex-1 min-h-0 flex items-center justify-center overflow-hidden p-4 ${
+        className={`relative flex-1 min-h-0 flex items-center justify-center overflow-hidden p-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400/60 ${
           isZoomed ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
         }`}
       >
-        {!imgError ? (
+        {!(previewError && stripError) ? (
           <div
             style={{
               transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
@@ -310,19 +424,25 @@ export function LoupeView() {
             className="relative max-w-full max-h-full flex items-center justify-center"
           >
             {!fullPreviewReady ? (
-              <img
-                src={mediaUrl("strip", shot.previewPath)}
-                alt={shot.displayName}
-                draggable={false}
-                style={
-                  stageBox
-                    ? { width: `${stageBox.w}px`, height: `${stageBox.h}px` }
-                    : undefined
-                }
-                className={`object-contain select-none ${
-                  !stageBox ? "w-full h-full" : ""
-                } ${shot.flag === "reject" ? "opacity-45 grayscale-[35%]" : ""}`}
-              />
+              !stripError && (
+                <img
+                  src={mediaUrl("strip", shot.previewPath)}
+                  alt={shot.displayName}
+                  draggable={false}
+                  onLoad={() =>
+                    setFailedStripPath((cur) => (cur === shot.previewPath ? null : cur))
+                  }
+                  onError={() => setFailedStripPath(shot.previewPath)}
+                  style={
+                    stageBox
+                      ? { width: `${stageBox.w}px`, height: `${stageBox.h}px` }
+                      : undefined
+                  }
+                  className={`object-contain select-none ${
+                    !stageBox ? "w-full h-full" : ""
+                  } ${shot.flag === "reject" ? "opacity-45 grayscale-[35%]" : ""}`}
+                />
+              )
             ) : (
               <>
                 <img
@@ -404,6 +524,21 @@ export function LoupeView() {
               ref.index >= 0
                 ? `${ref.index + 1}/${series.members.length}`
                 : `·/${series.members.length}`;
+            const overlayKinds: SeriesKind[] = [];
+            const seenKinds = new Set<SeriesKind>([series.kind]);
+            for (const label of series.labels ?? []) {
+              if (label !== "similar" && !seenKinds.has(label)) {
+                seenKinds.add(label);
+                overlayKinds.push(label);
+              }
+            }
+            for (let idx = 1; idx < allSeriesInfos.length; idx++) {
+              const k = allSeriesInfos[idx].series.kind;
+              if (k !== "similar" && !seenKinds.has(k)) {
+                seenKinds.add(k);
+                overlayKinds.push(k);
+              }
+            }
 
             return (
               <div
@@ -417,6 +552,25 @@ export function LoupeView() {
                   {t("seriesLabel")} {posLabel}
                 </span>
                 <span className="opacity-80">· {t(style.labelKey)}</span>
+
+                {overlayKinds.map((kind) => {
+                  const overlayStyle = getSeriesStyle(kind);
+                  return (
+                    <span
+                      key={kind}
+                      title={`${t("seriesOverlayTooltip")} ${t(overlayStyle.labelKey)}`}
+                      className={`px-1.5 py-0.2 rounded border text-[10px] font-medium ${overlayStyle.pill}`}
+                    >
+                      + {overlayStyle.shortTag || t(overlayStyle.labelKey)}
+                    </span>
+                  );
+                })}
+
+                {!series.confirmed && series.origin === "manualOverride" && (
+                  <span className="px-1.5 py-0.2 rounded bg-teal-500/25 border border-teal-400/40 text-teal-200 text-[10px]">
+                    {t("seriesOriginOverride")}
+                  </span>
+                )}
 
                 {evVal !== undefined && (
                   <span className="px-1.5 py-0.2 rounded bg-black/40 font-mono text-[10px]">
@@ -444,8 +598,11 @@ export function LoupeView() {
                   <button
                     type="button"
                     onClick={async () => {
-                      await dissolveSeries(series.id);
-                      showToast(t("seriesDissolvedToast"));
+                      const ok = await dissolveSeries(series.id);
+                      const err = useSeriesStore.getState().lastError;
+                      if (!ok) showToast(err ?? t("seriesPartialWriteWarning"));
+                      else if (err) showToast(`${t("seriesPartialWriteWarning")}: ${err}`);
+                      else showToast(t("seriesDissolvedToast"));
                     }}
                     title={t("seriesOrphanedHint")}
                     className="px-1.5 py-0.5 rounded bg-rose-500/25 hover:bg-rose-500/40 text-rose-200 text-[10px] cursor-pointer"
@@ -460,7 +617,10 @@ export function LoupeView() {
                       type="button"
                       onClick={async () => {
                         const tag = await confirmSeries(series.kind, series.members);
-                        if (tag) showToast(t("seriesConfirmedToast"));
+                        const err = useSeriesStore.getState().lastError;
+                        if (tag && err) showToast(`${t("seriesPartialWriteWarning")}: ${err}`);
+                        else if (tag) showToast(t("seriesConfirmedToast"));
+                        else if (err) showToast(err);
                       }}
                       className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-600/85 hover:bg-emerald-500 text-white text-[10px] font-medium cursor-pointer"
                     >
@@ -471,6 +631,7 @@ export function LoupeView() {
                       type="button"
                       onClick={() => dismissSuggestion(series.id)}
                       title={t("seriesDismissButton")}
+                      aria-label={t("seriesDismissButton")}
                       className="p-0.5 rounded hover:bg-black/30 text-current opacity-80 hover:opacity-100 cursor-pointer"
                     >
                       <X className="w-3 h-3" />
@@ -482,10 +643,14 @@ export function LoupeView() {
                   <button
                     type="button"
                     onClick={async () => {
-                      await dissolveSeries(series.id);
-                      showToast(t("seriesDissolvedToast"));
+                      const ok = await dissolveSeries(series.id);
+                      const err = useSeriesStore.getState().lastError;
+                      if (!ok) showToast(err ?? t("seriesPartialWriteWarning"));
+                      else if (err) showToast(`${t("seriesPartialWriteWarning")}: ${err}`);
+                      else showToast(t("seriesDissolvedToast"));
                     }}
                     title={t("seriesDissolveButton")}
+                    aria-label={t("seriesDissolveButton")}
                     className="p-0.5 rounded hover:bg-black/30 text-current opacity-75 hover:opacity-100 cursor-pointer"
                   >
                     <X className="w-3 h-3" />
@@ -499,9 +664,13 @@ export function LoupeView() {
                       const prevPath = series.members[ref.index - 1];
                       if (await splitSeriesAt(prevPath, shot.primaryPath)) {
                         showToast(t("seriesSplitToast"));
+                      } else {
+                        const err = useSeriesStore.getState().lastError;
+                        if (err) showToast(err);
                       }
                     }}
                     title={t("seriesSplitBefore")}
+                    aria-label={t("seriesSplitBefore")}
                     className="p-0.5 rounded hover:bg-black/30 text-current opacity-80 hover:opacity-100 cursor-pointer"
                   >
                     <Scissors className="w-3 h-3" />
@@ -516,11 +685,17 @@ export function LoupeView() {
                       type="button"
                       onClick={async () => {
                         const nextShot = visible[activeIdx + 1];
-                        if (nextShot && (await mergeSeriesPair(shot.primaryPath, nextShot.primaryPath))) {
-                          showToast(t("seriesMergedToast"));
+                        if (nextShot) {
+                          if (await mergeSeriesPair(shot.primaryPath, nextShot.primaryPath)) {
+                            showToast(t("seriesMergedToast"));
+                          } else {
+                            const err = useSeriesStore.getState().lastError;
+                            if (err) showToast(err);
+                          }
                         }
                       }}
                       title={t("seriesMergeNext")}
+                      aria-label={t("seriesMergeNext")}
                       className="p-0.5 rounded hover:bg-black/30 text-current opacity-80 hover:opacity-100 cursor-pointer"
                     >
                       <Link2 className="w-3 h-3" />
@@ -555,8 +730,11 @@ export function LoupeView() {
           )}
 
           <button
+            type="button"
             onClick={toggleClipping}
             title={t("clippingTooltip")}
+            aria-label={t("clippingTooltip")}
+            aria-pressed={showClipping}
             className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
               showClipping
                 ? "bg-rose-500/25 border-rose-400/60 text-rose-200"
@@ -567,8 +745,11 @@ export function LoupeView() {
           </button>
 
           <button
+            type="button"
             onClick={toggleFocusPeaking}
             title={t("focusPeakingTooltip")}
+            aria-label={t("focusPeakingTooltip")}
+            aria-pressed={showFocusPeaking}
             className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
               showFocusPeaking
                 ? "bg-emerald-500/25 border-emerald-400/60 text-emerald-200"
@@ -579,17 +760,24 @@ export function LoupeView() {
           </button>
 
           <button
+            type="button"
             onClick={() => {
               if (isZoomed) {
                 setScale(1);
                 setPan({ x: 0, y: 0 });
                 setZoomed(false);
               } else {
-                setScale(oneToOneScale);
+                setScale(zoomToggleTarget);
                 setZoomed(true);
               }
             }}
             title={t("zoomToggleTooltip")}
+            aria-label={
+              isZoomed
+                ? `${t("zoomToggleTooltip")} (${actualZoomPct}%)`
+                : t("zoomToggleTooltip")
+            }
+            aria-pressed={isZoomed}
             className="flex items-center gap-1 px-2 py-1.5 rounded-lg bg-[#141418]/85 border border-zinc-800/80 text-zinc-300 hover:text-white hover:bg-zinc-800 transition-colors cursor-pointer text-xs tabular-nums"
           >
             {isZoomed ? (
@@ -606,6 +794,9 @@ export function LoupeView() {
         {/* Minimap while zoomed */}
         {miniBox && (
           <div
+            role="button"
+            tabIndex={0}
+            aria-label={t("minimapTooltip")}
             onClick={handleMinimapClick}
             title={t("minimapTooltip")}
             className="absolute bottom-16 right-3 w-36 rounded-lg overflow-hidden border border-zinc-700 bg-black/80 shadow-2xl cursor-crosshair"
@@ -631,11 +822,13 @@ export function LoupeView() {
         {/* Side navigation arrows */}
         {activeIdx > 0 && (
           <button
+            type="button"
             onClick={(e) => {
               e.stopPropagation();
               stepActive(-1);
             }}
             title={t("prevImageTooltip")}
+            aria-label={t("prevImageTooltip")}
             className="absolute left-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-[#141418]/70 hover:bg-zinc-800/90 text-zinc-300 hover:text-white border border-zinc-800/60 transition-opacity opacity-60 hover:opacity-100 cursor-pointer"
           >
             <ChevronLeft className="w-5 h-5" />
@@ -643,11 +836,13 @@ export function LoupeView() {
         )}
         {activeIdx < visible.length - 1 && (
           <button
+            type="button"
             onClick={(e) => {
               e.stopPropagation();
               stepActive(1);
             }}
             title={t("nextImageTooltip")}
+            aria-label={t("nextImageTooltip")}
             className="absolute right-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-[#141418]/70 hover:bg-zinc-800/90 text-zinc-300 hover:text-white border border-zinc-800/60 transition-opacity opacity-60 hover:opacity-100 cursor-pointer"
           >
             <ChevronRight className="w-5 h-5" />
@@ -660,13 +855,15 @@ export function LoupeView() {
             onClick={(e) => e.stopPropagation()}
             className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#141418]/80 backdrop-blur-md border border-zinc-800/80"
           >
-            {seriesMemberShots.map((memberShot) => {
+            {seriesMemberShots.map((memberShot, idx) => {
               const isCur = memberShot.id === shot.id;
               return (
                 <button
                   key={memberShot.primaryPath}
                   type="button"
                   title={memberShot.displayName}
+                  aria-label={`${memberShot.displayName} (${idx + 1}/${seriesMemberShots.length})`}
+                  aria-current={isCur ? "true" : undefined}
                   onClick={() => setActiveId(memberShot.id)}
                   className={`rounded-full transition-all cursor-pointer ${
                     isCur ? "w-2.5 h-2.5 ring-2 ring-white" : "w-2 h-2 opacity-75 hover:opacity-100"

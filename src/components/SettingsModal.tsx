@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -20,7 +20,9 @@ import { useGalleryStore } from "../store/useGalleryStore";
 import { useSeriesStore } from "../store/useSeriesStore";
 import { useT } from "../i18n";
 import { Dropdown } from "./Dropdown";
+import { ModalFrame } from "./ModalFrame";
 import type {
+  AppSettings,
   ImmichConfigStatus,
   ImmichConnectionInfo,
   SaveImmichConfigResponse,
@@ -31,9 +33,163 @@ import type {
   ViewMode,
 } from "../types/gallery";
 
+export type SettingsFieldKey =
+  | "rapidrawCommand"
+  | "defaultViewMode"
+  | "syncJpgSidecar"
+  | "enableXmpSync"
+  | "autoAdvance"
+  | "confirmDelete"
+  | "includeSubfolders"
+  | "language"
+  | "theme"
+  | "seriesEnabled"
+  | "shootingProfile"
+  | "seriesOverrides"
+  | "immichUrl"
+  | "immichAllowInvalidCerts";
+
+export interface SettingsFormDraft {
+  rapidrawCmd: string;
+  defaultViewMode: ViewMode;
+  syncJpgSidecar: boolean;
+  enableXmpSync: boolean;
+  autoAdvance: boolean;
+  confirmDelete: boolean;
+  includeSubfolders: boolean;
+  language: string;
+  theme: UiTheme;
+  seriesEnabled: boolean;
+  shootingProfile: ShootingProfile;
+  seriesOverrides: SeriesOverrides;
+  immichUrl: string;
+  immichAllowInvalidCerts: boolean;
+}
+
+export function buildSettingsDraft(
+  settings: AppSettings,
+  immichStatus: ImmichConfigStatus | null,
+): SettingsFormDraft {
+  return {
+    rapidrawCmd: settings.rapidrawCommand ?? "",
+    defaultViewMode: settings.defaultViewMode,
+    syncJpgSidecar: settings.syncJpgSidecar,
+    enableXmpSync: settings.enableXmpSync,
+    autoAdvance: settings.autoAdvance,
+    confirmDelete: settings.confirmDelete,
+    includeSubfolders: settings.includeSubfolders,
+    language: settings.language || "auto",
+    theme: settings.theme === "light" ? "light" : "dark",
+    seriesEnabled: settings.seriesEnabled ?? true,
+    shootingProfile: settings.shootingProfile ?? "general",
+    seriesOverrides: settings.seriesOverrides ?? {},
+    immichUrl: immichStatus?.serverUrl ?? settings.immichUrl ?? "",
+    immichAllowInvalidCerts:
+      immichStatus?.allowInvalidCerts ?? settings.immichAllowInvalidCerts ?? false,
+  };
+}
+
+export function hydrateSettingsDraftPreservingDirty(
+  current: SettingsFormDraft,
+  hydrated: SettingsFormDraft,
+  dirtyFields: ReadonlySet<SettingsFieldKey>,
+): SettingsFormDraft {
+  return {
+    rapidrawCmd: dirtyFields.has("rapidrawCommand") ? current.rapidrawCmd : hydrated.rapidrawCmd,
+    defaultViewMode: dirtyFields.has("defaultViewMode")
+      ? current.defaultViewMode
+      : hydrated.defaultViewMode,
+    syncJpgSidecar: dirtyFields.has("syncJpgSidecar")
+      ? current.syncJpgSidecar
+      : hydrated.syncJpgSidecar,
+    enableXmpSync: dirtyFields.has("enableXmpSync")
+      ? current.enableXmpSync
+      : hydrated.enableXmpSync,
+    autoAdvance: dirtyFields.has("autoAdvance") ? current.autoAdvance : hydrated.autoAdvance,
+    confirmDelete: dirtyFields.has("confirmDelete")
+      ? current.confirmDelete
+      : hydrated.confirmDelete,
+    includeSubfolders: dirtyFields.has("includeSubfolders")
+      ? current.includeSubfolders
+      : hydrated.includeSubfolders,
+    language: dirtyFields.has("language") ? current.language : hydrated.language,
+    theme: dirtyFields.has("theme") ? current.theme : hydrated.theme,
+    seriesEnabled: dirtyFields.has("seriesEnabled")
+      ? current.seriesEnabled
+      : hydrated.seriesEnabled,
+    shootingProfile: dirtyFields.has("shootingProfile")
+      ? current.shootingProfile
+      : hydrated.shootingProfile,
+    seriesOverrides: dirtyFields.has("seriesOverrides")
+      ? current.seriesOverrides
+      : hydrated.seriesOverrides,
+    immichUrl: dirtyFields.has("immichUrl") ? current.immichUrl : hydrated.immichUrl,
+    immichAllowInvalidCerts: dirtyFields.has("immichAllowInvalidCerts")
+      ? current.immichAllowInvalidCerts
+      : hydrated.immichAllowInvalidCerts,
+  };
+}
+
+/** Builds the general settings patch without Immich fields (which are mutated exclusively via `save_immich_config`, RS-049). */
+export function buildGeneralSettingsPatch(draft: SettingsFormDraft): Partial<AppSettings> {
+  return {
+    rapidrawCommand: draft.rapidrawCmd.trim() || null,
+    defaultViewMode: draft.defaultViewMode,
+    syncJpgSidecar: draft.syncJpgSidecar,
+    enableXmpSync: draft.enableXmpSync,
+    autoAdvance: draft.autoAdvance,
+    confirmDelete: draft.confirmDelete,
+    includeSubfolders: draft.includeSubfolders,
+    language: draft.language,
+    theme: draft.theme,
+    seriesEnabled: draft.seriesEnabled,
+    shootingProfile: draft.shootingProfile,
+    seriesOverrides: draft.seriesOverrides,
+  };
+}
+
+/** Clamps numeric series override inputs strictly within [min, max], falling back when non-finite (RS-071). */
+export function clampSeriesNumber(raw: string | number, min: number, max: number, fallback: number): number {
+  const parsed = typeof raw === "number" ? raw : Number(raw);
+  const candidate = Number.isFinite(parsed) && parsed !== 0 ? parsed : fallback;
+  return Math.min(max, Math.max(min, candidate));
+}
+
+/** Returns true when the entered Immich URL uses plaintext `http://` on a non-loopback host (RS-081). */
+export function isInsecureHttpUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed.toLowerCase().startsWith("http://")) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host === "::1" ||
+      host === "127.0.0.1" ||
+      /^127\.\d+\.\d+\.\d+$/.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
 export function SettingsModal() {
   const t = useT();
-  const sourceMode = useGalleryStore((s) => s.sourceMode);
+  const idPrefix = useId();
+  const headingId = `${idPrefix}-title`;
+  const rrCmdId = `${idPrefix}-rr-cmd`;
+  const immichUrlId = `${idPrefix}-immich-url`;
+  const immichKeyId = `${idPrefix}-immich-key`;
+  const seriesEnabledId = `${idPrefix}-series-enabled`;
+  const seriesCutId = `${idPrefix}-series-cut`;
+  const viewModeId = `${idPrefix}-view-mode`;
+  const languageId = `${idPrefix}-language`;
+  const initialized = useGalleryStore((s) => s.initialized);
   const settings = useGalleryStore((s) => s.settings);
   const rapidrawInfo = useGalleryStore((s) => s.rapidrawInfo);
   const immichStatus = useGalleryStore((s) => s.immichStatus);
@@ -41,10 +197,6 @@ export function SettingsModal() {
   const saveSettings = useGalleryStore((s) => s.saveSettings);
   const refreshRapidRawDetection = useGalleryStore((s) => s.refreshRapidRawDetection);
   const refreshImmichStatus = useGalleryStore((s) => s.refreshImmichStatus);
-  const closeImmichSession = useGalleryStore((s) => s.closeImmichSession);
-  const viewMode = useGalleryStore((s) => s.viewMode);
-  const activeId = useGalleryStore((s) => s.activeId);
-  const shots = useGalleryStore((s) => s.shots);
 
   const presets = useSeriesStore((s) => s.presets);
   const loadPresets = useSeriesStore((s) => s.loadPresets);
@@ -52,34 +204,47 @@ export function SettingsModal() {
   const startSeriesAnalysis = useSeriesStore((s) => s.startAnalysis);
   const resetSeries = useSeriesStore((s) => s.reset);
 
-  const [rapidrawCmd, setRapidrawCmd] = useState(settings.rapidrawCommand ?? "");
-  const [defaultViewMode, setDefaultViewMode] = useState<ViewMode>(settings.defaultViewMode);
-  const [syncJpgSidecar, setSyncJpgSidecar] = useState(settings.syncJpgSidecar);
-  const [enableXmpSync, setEnableXmpSync] = useState(settings.enableXmpSync);
-  const [autoAdvance, setAutoAdvance] = useState(settings.autoAdvance);
-  const [confirmDelete, setConfirmDelete] = useState(settings.confirmDelete);
-  const [includeSubfolders, setIncludeSubfolders] = useState(settings.includeSubfolders);
-  const [language, setLanguage] = useState(settings.language || "auto");
-  const [theme, setTheme] = useState<UiTheme>(settings.theme === "light" ? "light" : "dark");
+  const [draft, setDraft] = useState<SettingsFormDraft>(() =>
+    buildSettingsDraft(settings, immichStatus),
+  );
+  const {
+    rapidrawCmd,
+    defaultViewMode,
+    syncJpgSidecar,
+    enableXmpSync,
+    autoAdvance,
+    confirmDelete,
+    includeSubfolders,
+    language,
+    theme,
+    seriesEnabled,
+    shootingProfile,
+    seriesOverrides,
+    immichUrl,
+    immichAllowInvalidCerts,
+  } = draft;
 
-  const [seriesEnabled, setSeriesEnabled] = useState(settings.seriesEnabled ?? true);
-  const [shootingProfile, setShootingProfile] = useState<ShootingProfile>(
-    settings.shootingProfile ?? "general",
-  );
-  const [seriesOverrides, setSeriesOverrides] = useState<SeriesOverrides>(
-    settings.seriesOverrides ?? {},
-  );
   const [showSeriesAdvanced, setShowSeriesAdvanced] = useState(false);
-
-  const [immichUrl, setImmichUrl] = useState(immichStatus?.serverUrl ?? settings.immichUrl ?? "");
   const [immichApiKey, setImmichApiKey] = useState("");
-  const [immichAllowInvalidCerts, setImmichAllowInvalidCerts] = useState(
-    immichStatus?.allowInvalidCerts ?? settings.immichAllowInvalidCerts ?? false,
-  );
   const [immichTesting, setImmichTesting] = useState(false);
   const [immichTestOk, setImmichTestOk] = useState<ImmichConnectionInfo | null>(null);
   const [immichTestErr, setImmichTestErr] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const mountedRef = useRef(true);
+  const dirtyRef = useRef<Set<SettingsFieldKey>>(new Set());
+  const wasInitializedRef = useRef(initialized);
+  const testConnSeqRef = useRef(0);
+  const clearKeySeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     void refreshRapidRawDetection();
@@ -89,12 +254,53 @@ export function SettingsModal() {
     }
   }, [loadPresets, presets.length, refreshImmichStatus, refreshRapidRawDetection]);
 
+  // Re-sync untouched fields once init() finishes loading persisted settings (RS-022)
   useEffect(() => {
-    if (immichStatus) {
-      setImmichUrl(immichStatus.serverUrl);
-      setImmichAllowInvalidCerts(immichStatus.allowInvalidCerts);
+    if (!wasInitializedRef.current && initialized) {
+      wasInitializedRef.current = true;
+      setDraft((prev) =>
+        hydrateSettingsDraftPreservingDirty(
+          prev,
+          buildSettingsDraft(settings, immichStatus),
+          dirtyRef.current,
+        ),
+      );
+    } else if (initialized) {
+      wasInitializedRef.current = true;
     }
+  }, [initialized, settings, immichStatus]);
+
+  useEffect(() => {
+    if (!immichStatus) return;
+    setDraft((prev) => ({
+      ...prev,
+      immichUrl: dirtyRef.current.has("immichUrl") ? prev.immichUrl : immichStatus.serverUrl,
+      immichAllowInvalidCerts: dirtyRef.current.has("immichAllowInvalidCerts")
+        ? prev.immichAllowInvalidCerts
+        : immichStatus.allowInvalidCerts,
+    }));
   }, [immichStatus]);
+
+  const updateField = <K extends keyof SettingsFormDraft>(
+    dirtyKey: SettingsFieldKey,
+    draftKey: K,
+    value: SettingsFormDraft[K],
+  ) => {
+    dirtyRef.current.add(dirtyKey);
+    setDraft((prev) => ({ ...prev, [draftKey]: value }));
+  };
+
+  const updateSeriesOverrides = (updater: (prev: SeriesOverrides) => SeriesOverrides) => {
+    dirtyRef.current.add("seriesOverrides");
+    setDraft((prev) => ({ ...prev, seriesOverrides: updater(prev.seriesOverrides) }));
+  };
+
+  const invalidateImmichTest = () => {
+    testConnSeqRef.current += 1;
+    setImmichTesting(false);
+    setImmichTestOk(null);
+    setImmichTestErr(null);
+  };
 
   const browseBinary = async () => {
     const picked = await open({
@@ -102,12 +308,14 @@ export function SettingsModal() {
       multiple: false,
       title: t("settingsRapidRawBrowseTitle"),
     });
+    if (!mountedRef.current) return;
     if (typeof picked === "string") {
-      setRapidrawCmd(picked);
+      updateField("rapidrawCommand", "rapidrawCmd", picked);
     }
   };
 
   const handleTestImmich = async () => {
+    const seq = ++testConnSeqRef.current;
     setImmichTesting(true);
     setImmichTestOk(null);
     setImmichTestErr(null);
@@ -117,94 +325,107 @@ export function SettingsModal() {
         apiKey: immichApiKey.trim() || null,
         allowInvalidCerts: immichAllowInvalidCerts,
       });
+      if (!mountedRef.current || seq !== testConnSeqRef.current) return;
       setImmichTestOk(info);
     } catch (err) {
+      if (!mountedRef.current || seq !== testConnSeqRef.current) return;
       setImmichTestErr(String(err));
     } finally {
-      setImmichTesting(false);
+      if (mountedRef.current && seq === testConnSeqRef.current) {
+        setImmichTesting(false);
+      }
     }
   };
 
   const handleClearImmichKey = async () => {
-    setImmichTestOk(null);
-    setImmichTestErr(null);
+    invalidateImmichTest();
+    const seq = ++clearKeySeqRef.current;
     try {
       await invoke<ImmichConfigStatus>("clear_immich_api_key");
+      useGalleryStore.getState().cancelPendingImmichSession();
+      void refreshImmichStatus();
+      if (!mountedRef.current || seq !== clearKeySeqRef.current) return;
       setImmichApiKey("");
-      if (sourceMode === "immich") {
-        closeImmichSession();
-      }
-      await refreshImmichStatus();
     } catch (err) {
+      if (!mountedRef.current || seq !== clearKeySeqRef.current) return;
       setImmichTestErr(String(err));
     }
   };
 
   const handleSave = async () => {
+    if (!initialized || saving) return;
+    const seq = ++saveSeqRef.current;
+    testConnSeqRef.current += 1;
     setSaving(true);
+    setImmichTesting(false);
     setImmichTestErr(null);
+    setSaveError(null);
     try {
       const savedImmich = await invoke<SaveImmichConfigResponse>("save_immich_config", {
         serverUrl: immichUrl,
         apiKey: immichApiKey.trim() || null,
         allowInvalidCerts: immichAllowInvalidCerts,
       });
-      const prevSeriesEnabled = settings.seriesEnabled ?? true;
-      await saveSettings({
-        rapidrawCommand: rapidrawCmd.trim() || null,
-        defaultViewMode,
-        syncJpgSidecar,
-        enableXmpSync,
-        autoAdvance,
-        confirmDelete,
-        includeSubfolders,
-        language,
-        theme,
-        immichUrl: savedImmich.status.serverUrl || null,
-        immichAllowInvalidCerts: savedImmich.status.allowInvalidCerts,
-        seriesEnabled,
-        shootingProfile,
-        seriesOverrides,
-      });
-      if (seriesEnabled) {
-        clearSessionConfig(useGalleryStore.getState().settings);
+      if (savedImmich.sessionReset) {
+        useGalleryStore.getState().cancelPendingImmichSession();
       }
-      if (seriesEnabled && !prevSeriesEnabled && shots.length > 0) {
-        const activeShot = shots.find((s) => s.id === activeId);
-        void startSeriesAnalysis(activeShot?.primaryPath ?? null, viewMode, true);
+      await refreshImmichStatus();
+      if (!mountedRef.current || seq !== saveSeqRef.current) return;
+
+      const prevSeriesEnabled = useGalleryStore.getState().settings.seriesEnabled ?? true;
+      const savedOk = await saveSettings(buildGeneralSettingsPatch(draft));
+      if (!mountedRef.current || seq !== saveSeqRef.current) return;
+      if (!savedOk) {
+        const storeErr = useGalleryStore.getState().error;
+        setSaveError(storeErr || "Failed to save settings.");
+        return;
+      }
+
+      const latestState = useGalleryStore.getState();
+      if (seriesEnabled) {
+        clearSessionConfig(latestState.settings);
+      }
+      if (seriesEnabled && !prevSeriesEnabled && latestState.shots.length > 0) {
+        const activeShot = latestState.shots.find((s) => s.id === latestState.activeId);
+        void startSeriesAnalysis(activeShot?.primaryPath ?? null, latestState.viewMode, true);
       } else if (!seriesEnabled && prevSeriesEnabled) {
         resetSeries();
       }
-      if (savedImmich.sessionReset && sourceMode === "immich") {
-        closeImmichSession();
-      }
-      await refreshImmichStatus();
       setShowSettings(false);
     } catch (err) {
-      setImmichTestErr(String(err));
+      if (!mountedRef.current || seq !== saveSeqRef.current) return;
+      const msg = String(err);
+      setImmichTestErr(msg);
+      setSaveError(msg);
     } finally {
-      setSaving(false);
+      if (mountedRef.current && seq === saveSeqRef.current) {
+        setSaving(false);
+      }
     }
   };
 
   return (
-    <div
-      onClick={() => setShowSettings(false)}
-      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+    <ModalFrame
+      labelledBy={headingId}
+      onClose={saving ? undefined : () => setShowSettings(false)}
+      disableEscape={saving}
+      disableBackdropClose={saving}
+      backdropClassName="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+      className="w-full max-w-lg max-h-[90vh] flex flex-col rounded-2xl bg-[var(--ui-panel)] border border-[var(--ui-border)] shadow-2xl overflow-hidden text-sm text-[var(--ui-text)]"
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg max-h-[90vh] flex flex-col rounded-2xl bg-[var(--ui-panel)] border border-[var(--ui-border)] shadow-2xl overflow-hidden text-sm text-[var(--ui-text)]"
-      >
-        <div className="px-5 py-4 border-b border-[var(--ui-border)] flex items-center justify-between shrink-0">
-          <h2 className="font-semibold text-[var(--ui-text)]">{t("settings")}</h2>
-          <button
-            onClick={() => setShowSettings(false)}
-            className="p-1 rounded hover:bg-[var(--ui-control)] text-[var(--ui-text-muted)] hover:text-[var(--ui-text)] cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+      <div className="px-5 py-4 border-b border-[var(--ui-border)] flex items-center justify-between shrink-0">
+        <h2 id={headingId} className="font-semibold text-[var(--ui-text)]">{t("settings")}</h2>
+        <button
+          type="button"
+          disabled={saving}
+          aria-label={t("close")}
+          title={t("close")}
+          onClick={() => setShowSettings(false)}
+          className="p-1 rounded hover:bg-[var(--ui-control)] text-[var(--ui-text-muted)] hover:text-[var(--ui-text)] disabled:opacity-40 cursor-pointer"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
 
         <div className="p-5 space-y-5 overflow-y-auto">
           {/* UI Theme (only chrome: top/bottom/modals; photo stage always stays dark) */}
@@ -215,7 +436,7 @@ export function SettingsModal() {
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => setTheme("dark")}
+                onClick={() => updateField("theme", "theme", "dark")}
                 className={`flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                   theme === "dark"
                     ? "bg-emerald-500/15 border-emerald-500 text-emerald-500"
@@ -227,7 +448,7 @@ export function SettingsModal() {
               </button>
               <button
                 type="button"
-                onClick={() => setTheme("light")}
+                onClick={() => updateField("theme", "theme", "light")}
                 className={`flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                   theme === "light"
                     ? "bg-emerald-500/15 border-emerald-500 text-emerald-600"
@@ -242,7 +463,10 @@ export function SettingsModal() {
 
           {/* RapidRAW detection & command override */}
           <div className="space-y-2">
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--ui-text-muted)]">
+            <label
+              htmlFor={rrCmdId}
+              className="block text-xs font-semibold uppercase tracking-wider text-[var(--ui-text-muted)]"
+            >
               {t("settingsRapidRawIntegration")}
             </label>
 
@@ -265,15 +489,17 @@ export function SettingsModal() {
 
             <div className="flex items-center gap-2">
               <input
+                id={rrCmdId}
                 type="text"
                 value={rapidrawCmd}
-                onChange={(e) => setRapidrawCmd(e.target.value)}
+                onChange={(e) => updateField("rapidrawCommand", "rapidrawCmd", e.target.value)}
                 placeholder={t("settingsRapidRawPlaceholder")}
                 className="flex-1 px-3 py-2 rounded-lg bg-[var(--ui-input)] border border-[var(--ui-border)] text-xs text-[var(--ui-text)] placeholder:text-[var(--ui-text-subtle)] focus:outline-none focus:border-emerald-500 font-mono"
               />
               <button
                 type="button"
                 onClick={browseBinary}
+                aria-label={t("settingsRapidRawBrowseTooltip")}
                 title={t("settingsRapidRawBrowseTooltip")}
                 className="px-2.5 py-2 rounded-lg bg-[var(--ui-control)] hover:bg-[var(--ui-control-hover)] text-[var(--ui-text)] cursor-pointer"
               >
@@ -285,10 +511,10 @@ export function SettingsModal() {
           {/* Immich integration (RapidRAW server-side metadata sync) */}
           <div className="space-y-2.5 p-3.5 rounded-xl bg-[var(--ui-input)]/50 border border-[var(--ui-border)]">
             <div className="flex items-center justify-between gap-2">
-              <label className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--ui-text-muted)]">
+              <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--ui-text-muted)]">
                 <Cloud className="w-3.5 h-3.5 text-sky-400" />
                 <span>{t("immichSectionTitle")}</span>
-              </label>
+              </div>
               <span
                 className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
                   immichStatus?.configured
@@ -303,25 +529,40 @@ export function SettingsModal() {
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-[11px] font-medium text-[var(--ui-text-muted)]">
+              <label
+                htmlFor={immichUrlId}
+                className="block text-[11px] font-medium text-[var(--ui-text-muted)]"
+              >
                 {t("immichServerUrlLabel")}
               </label>
               <input
+                id={immichUrlId}
                 type="url"
                 value={immichUrl}
                 onChange={(e) => {
-                  setImmichUrl(e.target.value);
-                  setImmichTestOk(null);
-                  setImmichTestErr(null);
+                  updateField("immichUrl", "immichUrl", e.target.value);
+                  invalidateImmichTest();
                 }}
                 placeholder={t("immichServerUrlPlaceholder")}
                 className="w-full px-3 py-2 rounded-lg bg-[var(--ui-input)] border border-[var(--ui-border)] text-xs text-[var(--ui-text)] placeholder:text-[var(--ui-text-subtle)] focus:outline-none focus:border-emerald-500 font-mono"
               />
+              {isInsecureHttpUrl(immichUrl) && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 px-3 py-2 rounded-lg text-xs border bg-amber-500/10 border-amber-500/40 text-amber-500"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">{t("immichInsecureHttpWarning")}</span>
+                </div>
+              )}
             </div>
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <label className="block text-[11px] font-medium text-[var(--ui-text-muted)]">
+                <label
+                  htmlFor={immichKeyId}
+                  className="block text-[11px] font-medium text-[var(--ui-text-muted)]"
+                >
                   {t("immichApiKeyLabel")}
                 </label>
                 {immichStatus?.hasApiKey && immichStatus.apiKeyPreview && (
@@ -332,12 +573,12 @@ export function SettingsModal() {
               </div>
               <div className="flex items-center gap-2">
                 <input
+                  id={immichKeyId}
                   type="password"
                   value={immichApiKey}
                   onChange={(e) => {
                     setImmichApiKey(e.target.value);
-                    setImmichTestOk(null);
-                    setImmichTestErr(null);
+                    invalidateImmichTest();
                   }}
                   placeholder={
                     immichStatus?.hasApiKey
@@ -351,6 +592,7 @@ export function SettingsModal() {
                   <button
                     type="button"
                     onClick={() => void handleClearImmichKey()}
+                    aria-label={t("immichClearKeyTooltip")}
                     title={t("immichClearKeyTooltip")}
                     className="px-2.5 py-2 rounded-lg bg-[var(--ui-control)] hover:bg-rose-500/20 text-[var(--ui-text-muted)] hover:text-rose-400 cursor-pointer"
                   >
@@ -365,9 +607,12 @@ export function SettingsModal() {
                 type="checkbox"
                 checked={immichAllowInvalidCerts}
                 onChange={(e) => {
-                  setImmichAllowInvalidCerts(e.target.checked);
-                  setImmichTestOk(null);
-                  setImmichTestErr(null);
+                  updateField(
+                    "immichAllowInvalidCerts",
+                    "immichAllowInvalidCerts",
+                    e.target.checked,
+                  );
+                  invalidateImmichTest();
                 }}
                 className="mt-0.5 accent-emerald-500"
               />
@@ -400,7 +645,10 @@ export function SettingsModal() {
             </div>
 
             {immichTestOk && (
-              <div className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs border bg-emerald-500/10 border-emerald-500/40 text-emerald-500">
+              <div
+                role="status"
+                className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs border bg-emerald-500/10 border-emerald-500/40 text-emerald-500"
+              >
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span className="truncate">
                   {t("immichConnectedPrefix")}{" "}
@@ -413,7 +661,10 @@ export function SettingsModal() {
             )}
 
             {immichTestErr && (
-              <div className="flex items-start gap-2 px-3 py-2 rounded-lg text-xs border bg-rose-500/10 border-rose-500/40 text-rose-400">
+              <div
+                role="alert"
+                className="flex items-start gap-2 px-3 py-2 rounded-lg text-xs border bg-rose-500/10 border-rose-500/40 text-rose-400"
+              >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span className="break-words">{immichTestErr}</span>
               </div>
@@ -471,13 +722,16 @@ export function SettingsModal() {
                       settings: Number((next.settings / sum).toFixed(2)),
                     }
                   : effWeights;
-              setSeriesOverrides((o) => ({ ...o, weights: norm }));
+              updateSeriesOverrides((o) => ({ ...o, weights: norm }));
             };
 
             return (
               <div className="space-y-3 p-3.5 rounded-xl bg-[var(--ui-input)]/50 border border-[var(--ui-border)]">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--ui-text-muted)]">
+                  <label
+                    htmlFor={seriesEnabledId}
+                    className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--ui-text-muted)] cursor-pointer"
+                  >
                     <Layers className="w-3.5 h-3.5 text-teal-400" />
                     <span>{t("seriesMenuTitle")}</span>
                     {hasOverrides && (
@@ -487,9 +741,11 @@ export function SettingsModal() {
                     )}
                   </label>
                   <input
+                    id={seriesEnabledId}
                     type="checkbox"
+                    aria-label={t("seriesToggleEnabled")}
                     checked={seriesEnabled}
-                    onChange={(e) => setSeriesEnabled(e.target.checked)}
+                    onChange={(e) => updateField("seriesEnabled", "seriesEnabled", e.target.checked)}
                     className="accent-teal-500 cursor-pointer"
                   />
                 </div>
@@ -503,8 +759,8 @@ export function SettingsModal() {
                             key={p.id}
                             type="button"
                             onClick={() => {
-                              setShootingProfile(p.id);
-                              setSeriesOverrides({});
+                              updateField("shootingProfile", "shootingProfile", p.id);
+                              updateField("seriesOverrides", "seriesOverrides", {});
                             }}
                             className={`px-2 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
                               shootingProfile === p.id
@@ -522,19 +778,22 @@ export function SettingsModal() {
                     {/* Sensitivity slider */}
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="text-[var(--ui-text-muted)]">{t("seriesSensitivity")}</span>
+                        <label htmlFor={seriesCutId} className="text-[var(--ui-text-muted)]">
+                          {t("seriesSensitivity")}
+                        </label>
                         <span className="font-mono tabular-nums text-[var(--ui-text)]">
                           {effCut.toFixed(2)}
                         </span>
                       </div>
                       <input
+                        id={seriesCutId}
                         type="range"
                         min={0.05}
                         max={0.85}
                         step={0.01}
                         value={effCut}
                         onChange={(e) =>
-                          setSeriesOverrides((o) => ({ ...o, cut: Number(e.target.value) }))
+                          updateSeriesOverrides((o) => ({ ...o, cut: Number(e.target.value) }))
                         }
                         className="w-full accent-teal-500 cursor-pointer"
                       />
@@ -551,7 +810,7 @@ export function SettingsModal() {
                           type="checkbox"
                           checked={effDetectHdr}
                           onChange={(e) =>
-                            setSeriesOverrides((o) => ({ ...o, detectHdr: e.target.checked }))
+                            updateSeriesOverrides((o) => ({ ...o, detectHdr: e.target.checked }))
                           }
                           className="accent-amber-500"
                         />
@@ -562,7 +821,7 @@ export function SettingsModal() {
                           type="checkbox"
                           checked={effDetectStack}
                           onChange={(e) =>
-                            setSeriesOverrides((o) => ({
+                            updateSeriesOverrides((o) => ({
                               ...o,
                               detectFocusStack: e.target.checked,
                             }))
@@ -578,6 +837,7 @@ export function SettingsModal() {
                       <div className="flex items-center justify-between">
                         <button
                           type="button"
+                          aria-expanded={showSeriesAdvanced}
                           onClick={() => setShowSeriesAdvanced((v) => !v)}
                           className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ui-text-muted)] hover:text-[var(--ui-text)] cursor-pointer"
                         >
@@ -591,7 +851,7 @@ export function SettingsModal() {
                         {hasOverrides && (
                           <button
                             type="button"
-                            onClick={() => setSeriesOverrides({})}
+                            onClick={() => updateField("seriesOverrides", "seriesOverrides", {})}
                             className="inline-flex items-center gap-1 text-[11px] text-teal-400 hover:underline cursor-pointer"
                           >
                             <RotateCcw className="w-3 h-3" />
@@ -613,9 +873,9 @@ export function SettingsModal() {
                                 max={3600}
                                 value={effMaxGap}
                                 onChange={(e) =>
-                                  setSeriesOverrides((o) => ({
+                                  updateSeriesOverrides((o) => ({
                                     ...o,
-                                    maxGapS: Math.max(1, Number(e.target.value) || 10),
+                                    maxGapS: clampSeriesNumber(e.target.value, 1, 3600, 10),
                                   }))
                                 }
                                 className="w-full px-2 py-1 rounded bg-[var(--ui-input)] border border-[var(--ui-border)] font-mono text-[var(--ui-text)]"
@@ -631,9 +891,9 @@ export function SettingsModal() {
                                 max={10}
                                 value={effPatience}
                                 onChange={(e) =>
-                                  setSeriesOverrides((o) => ({
+                                  updateSeriesOverrides((o) => ({
                                     ...o,
-                                    patience: Math.max(1, Math.min(10, Number(e.target.value) || 2)),
+                                    patience: clampSeriesNumber(e.target.value, 1, 10, 2),
                                   }))
                                 }
                                 className="w-full px-2 py-1 rounded bg-[var(--ui-input)] border border-[var(--ui-border)] font-mono text-[var(--ui-text)]"
@@ -649,9 +909,9 @@ export function SettingsModal() {
                                 max={50}
                                 value={effMaxShiftPct}
                                 onChange={(e) =>
-                                  setSeriesOverrides((o) => ({
+                                  updateSeriesOverrides((o) => ({
                                     ...o,
-                                    maxShift: Math.max(0.02, Math.min(0.5, (Number(e.target.value) || 25) / 100)),
+                                    maxShift: clampSeriesNumber(e.target.value, 2, 50, 25) / 100,
                                   }))
                                 }
                                 className="w-full px-2 py-1 rounded bg-[var(--ui-input)] border border-[var(--ui-border)] font-mono text-[var(--ui-text)]"
@@ -698,12 +958,16 @@ export function SettingsModal() {
 
           {/* Default view mode (custom themed Dropdown!) */}
           <div className="space-y-1.5">
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--ui-text-muted)]">
+            <label
+              htmlFor={viewModeId}
+              className="block text-xs font-semibold uppercase tracking-wider text-[var(--ui-text-muted)]"
+            >
               {t("settingsDefaultViewMode")}
             </label>
             <Dropdown<ViewMode>
+              id={viewModeId}
               value={defaultViewMode}
-              onChange={setDefaultViewMode}
+              onChange={(val) => updateField("defaultViewMode", "defaultViewMode", val)}
               options={[
                 { value: "smartPair", label: t("viewModeSmartPairOption") },
                 { value: "rawOnly", label: t("viewModeRawOnlyOption") },
@@ -718,7 +982,9 @@ export function SettingsModal() {
             <input
               type="checkbox"
               checked={includeSubfolders}
-              onChange={(e) => setIncludeSubfolders(e.target.checked)}
+              onChange={(e) =>
+                updateField("includeSubfolders", "includeSubfolders", e.target.checked)
+              }
               className="mt-0.5 accent-emerald-500"
             />
             <div>
@@ -736,7 +1002,7 @@ export function SettingsModal() {
             <input
               type="checkbox"
               checked={syncJpgSidecar}
-              onChange={(e) => setSyncJpgSidecar(e.target.checked)}
+              onChange={(e) => updateField("syncJpgSidecar", "syncJpgSidecar", e.target.checked)}
               className="mt-0.5 accent-emerald-500"
             />
             <div>
@@ -754,7 +1020,7 @@ export function SettingsModal() {
             <input
               type="checkbox"
               checked={enableXmpSync}
-              onChange={(e) => setEnableXmpSync(e.target.checked)}
+              onChange={(e) => updateField("enableXmpSync", "enableXmpSync", e.target.checked)}
               className="mt-0.5 accent-emerald-500"
             />
             <div>
@@ -768,7 +1034,7 @@ export function SettingsModal() {
             <input
               type="checkbox"
               checked={autoAdvance}
-              onChange={(e) => setAutoAdvance(e.target.checked)}
+              onChange={(e) => updateField("autoAdvance", "autoAdvance", e.target.checked)}
               className="mt-0.5 accent-emerald-500"
             />
             <div>
@@ -786,7 +1052,7 @@ export function SettingsModal() {
             <input
               type="checkbox"
               checked={confirmDelete}
-              onChange={(e) => setConfirmDelete(e.target.checked)}
+              onChange={(e) => updateField("confirmDelete", "confirmDelete", e.target.checked)}
               className="mt-0.5 accent-emerald-500"
             />
             <div>
@@ -801,12 +1067,16 @@ export function SettingsModal() {
 
           {/* Language (custom themed Dropdown!) */}
           <div className="space-y-1.5">
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[var(--ui-text-muted)]">
+            <label
+              htmlFor={languageId}
+              className="block text-xs font-semibold uppercase tracking-wider text-[var(--ui-text-muted)]"
+            >
               {t("languageLabel")}
             </label>
             <Dropdown<string>
+              id={languageId}
               value={language}
-              onChange={setLanguage}
+              onChange={(val) => updateField("language", "language", val)}
               options={[
                 { value: "auto", label: t("languageAuto") },
                 { value: "de", label: "Deutsch" },
@@ -814,26 +1084,36 @@ export function SettingsModal() {
               ]}
             />
           </div>
+
+          {saveError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 px-3 py-2 rounded-lg text-xs border bg-rose-500/10 border-rose-500/40 text-rose-400"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span className="break-words">{saveError}</span>
+            </div>
+          )}
         </div>
 
         <div className="px-5 py-3.5 border-t border-[var(--ui-border)] bg-[var(--ui-panel-footer)] flex justify-end gap-2 shrink-0">
           <button
             type="button"
+            disabled={saving}
             onClick={() => setShowSettings(false)}
-            className="px-3.5 py-1.5 rounded-lg text-xs text-[var(--ui-text-muted)] hover:text-[var(--ui-text)] hover:bg-[var(--ui-control)] cursor-pointer"
+            className="px-3.5 py-1.5 rounded-lg text-xs text-[var(--ui-text-muted)] hover:text-[var(--ui-text)] hover:bg-[var(--ui-control)] disabled:opacity-40 cursor-pointer"
           >
             {t("cancel")}
           </button>
           <button
             type="button"
-            disabled={saving}
+            disabled={!initialized || saving}
             onClick={() => void handleSave()}
-            className="px-4 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white cursor-pointer"
+            className="px-4 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white cursor-pointer disabled:cursor-default"
           >
             {t("save")}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalFrame>
   );
 }

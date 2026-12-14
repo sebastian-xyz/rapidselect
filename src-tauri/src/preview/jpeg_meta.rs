@@ -3,10 +3,11 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub(crate) const FAST_THUMB_HEADER_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_EMBEDDED_JPEG_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct JpegSpan {
-    pub(crate) offset: usize,
+    pub(crate) offset: u64,
     pub(crate) len: usize,
 }
 
@@ -45,9 +46,36 @@ pub(crate) fn read_u32(buf: &[u8], off: usize, le: bool) -> Option<u32> {
 }
 
 pub(crate) fn read_range(file: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; len];
+    if len > MAX_EMBEDDED_JPEG_BYTES {
+        return None;
+    }
     file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; len];
     file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Safely reads an embedded JPEG span from `file`, validating the length cap and
+/// 4-byte JPEG magic header BEFORE allocating the full buffer.
+pub(crate) fn read_jpeg_span_checked(
+    file: &mut File,
+    offset: u64,
+    len: usize,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let limit = max_bytes.min(MAX_EMBEDDED_JPEG_BYTES);
+    if len < 4 || len > limit {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut magic4 = [0u8; 4];
+    file.read_exact(&mut magic4).ok()?;
+    if !is_valid_jpeg_start(&magic4) {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    buf[..4].copy_from_slice(&magic4);
+    file.read_exact(&mut buf[4..]).ok()?;
     Some(buf)
 }
 
@@ -169,6 +197,46 @@ fn read_orientation_from_ifd(tiff: &[u8], bounds: &IfdBounds, le: bool) -> Optio
     None
 }
 
+pub(crate) fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
+    let hdr = parse_tiff_header(tiff)?;
+    let ifd0 = parse_ifd_bounds(tiff, hdr.ifd0_off, hdr.le)?;
+    read_orientation_from_ifd(tiff, &ifd0, hdr.le)
+}
+
+/// Parses width and height from the first JPEG Start Of Frame (SOF) segment.
+pub(crate) fn parse_jpeg_sof_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let mut dims = None;
+    for_each_jpeg_segment(data, |marker, _off, payload| {
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && payload.len() >= 5 {
+            let height = u16::from_be_bytes([payload[1], payload[2]]) as u32;
+            let width = u16::from_be_bytes([payload[3], payload[4]]) as u32;
+            if width > 0 && height > 0 {
+                dims = Some((width, height));
+                return false;
+            }
+        }
+        true
+    });
+    dims
+}
+
+fn aspect_ratios_compatible(primary: (u32, u32), preview: (u32, u32)) -> bool {
+    let (pw, ph) = (primary.0 as f64, primary.1 as f64);
+    let (mw, mh) = (preview.0 as f64, preview.1 as f64);
+    if pw <= 0.0 || ph <= 0.0 || mw <= 0.0 || mh <= 0.0 {
+        return false;
+    }
+    let r_primary = pw / ph;
+    let r_direct = mw / mh;
+    let r_rotated = mh / mw;
+    let rel_diff = |a: f64, b: f64| (a - b).abs() / a.max(b);
+    rel_diff(r_primary, r_direct) <= 0.15 || rel_diff(r_primary, r_rotated) <= 0.15
+}
+
 /// Sub-millisecond extraction of the embedded EXIF thumbnail (IFD1) from a standard `.JPG`/`.JPEG` file.
 /// Reads only the first 128 KB of the file and also returns the primary EXIF orientation.
 pub fn extract_jpeg_exif_thumb(path: &Path) -> Option<ExtractedThumb> {
@@ -182,38 +250,38 @@ pub fn extract_jpeg_exif_thumb(path: &Path) -> Option<ExtractedThumb> {
 /// Returns the MPF preview JPEG bytes together with the primary EXIF orientation.
 pub fn extract_jpeg_mpf_preview(path: &Path) -> Option<ExtractedThumb> {
     let mut file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len() as usize;
+    let file_len = file.metadata().ok()?.len();
     if file_len < 64 {
         return None;
     }
 
-    let head_len = file_len.min(FAST_THUMB_HEADER_BYTES);
+    let head_len = file_len.min(FAST_THUMB_HEADER_BYTES as u64) as usize;
     let buf = read_up_to(&mut file, head_len)?;
 
+    let primary_dims = parse_jpeg_sof_dimensions(&buf);
     let (span, orientation) = find_mpf_preview_span(&buf, file_len)?;
-    let bytes = read_range(&mut file, span.offset as u64, span.len)?;
-    if !is_valid_jpeg_start(&bytes) {
+    let bytes = read_jpeg_span_checked(&mut file, span.offset, span.len, MAX_EMBEDDED_JPEG_BYTES)?;
+
+    if let (Some(p_dims), Some(m_dims)) = (primary_dims, parse_jpeg_sof_dimensions(&bytes))
+        && !aspect_ratios_compatible(p_dims, m_dims)
+    {
         return None;
     }
 
     Some(ExtractedThumb { bytes, orientation })
 }
 
-fn find_mpf_preview_span(data: &[u8], file_len: usize) -> Option<(JpegSpan, u16)> {
+fn find_mpf_preview_span(data: &[u8], file_len: u64) -> Option<(JpegSpan, u16)> {
     let mut orientation = 1u16;
     let mut best: Option<JpegSpan> = None;
 
     for_each_jpeg_segment(data, |marker, payload_off, payload| {
         if marker == 0xE1 && payload.len() > 12 && payload.starts_with(b"Exif\0\0") {
-            let tiff = &payload[6..];
-            if let Some(hdr) = parse_tiff_header(tiff)
-                && let Some(ifd0) = parse_ifd_bounds(tiff, hdr.ifd0_off, hdr.le)
-                && let Some(o) = read_orientation_from_ifd(tiff, &ifd0, hdr.le)
-            {
+            if let Some(o) = parse_tiff_orientation(&payload[6..]) {
                 orientation = o;
             }
         } else if marker == 0xE2 && payload.len() > 12 && payload.starts_with(b"MPF\0") {
-            let tiff_base = payload_off + 4;
+            let tiff_base = (payload_off + 4) as u64;
             let tiff = &payload[4..];
             if let Some(span) = parse_mpf_best_preview(tiff, tiff_base, file_len) {
                 best = Some(span);
@@ -225,7 +293,7 @@ fn find_mpf_preview_span(data: &[u8], file_len: usize) -> Option<(JpegSpan, u16)
     best.map(|s| (s, orientation))
 }
 
-fn parse_mpf_best_preview(tiff: &[u8], tiff_base: usize, file_len: usize) -> Option<JpegSpan> {
+fn parse_mpf_best_preview(tiff: &[u8], tiff_base: u64, file_len: u64) -> Option<JpegSpan> {
     let hdr = parse_tiff_header(tiff)?;
     let ifd = parse_ifd_bounds(tiff, hdr.ifd0_off, hdr.le)?;
 
@@ -259,21 +327,30 @@ fn parse_mpf_best_preview(tiff: &[u8], tiff_base: usize, file_len: usize) -> Opt
         return None;
     }
 
-    // Prefer the smallest secondary MPF image >= 20 KB (typically VGA/HD camera preview ~80-450 KB)
+    // Prefer the smallest secondary MPF Large Thumbnail >= 20 KB (typically VGA/HD camera preview ~80-450 KB)
     let mut best_above: Option<JpegSpan> = None;
     let mut best_below: Option<JpegSpan> = None;
 
     for idx in 1..num_images {
         let off = entry_base + idx * 16;
+        let attr = read_u32(tiff, off, hdr.le)?;
+        // Per CIPA DC-007, accept only Large Thumbnail Class 1 (VGA) or Class 2 (Full HD).
+        // Reject undefined/gain maps (0x0000_0000), multi-frame/disparity/panorama (0x0002_*), and primary (0x0003_0000).
+        if !matches!(attr & 0x00FF_FFFF, 0x0001_0001 | 0x0001_0002) {
+            continue;
+        }
         let size = read_u32(tiff, off + 4, hdr.le)? as usize;
-        let rel_off = read_u32(tiff, off + 8, hdr.le)? as usize;
+        let rel_off = read_u32(tiff, off + 8, hdr.le)? as u64;
         if rel_off == 0 || !(12_000..=2_500_000).contains(&size) {
             continue;
         }
         let Some(abs_off) = tiff_base.checked_add(rel_off) else {
             continue;
         };
-        if abs_off.checked_add(size).is_none_or(|end| end > file_len) {
+        if abs_off
+            .checked_add(size as u64)
+            .is_none_or(|end| end > file_len)
+        {
             continue;
         }
         let span = JpegSpan {
@@ -497,6 +574,131 @@ mod tests {
 
         let mut f2 = File::open(&file_path).unwrap();
         assert_eq!(read_up_to(&mut f2, 4).unwrap(), b"0123");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_fake_jpeg_with_sof(width: u16, height: u16, payload_len: usize) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46];
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00]);
+        out.extend(std::iter::repeat_n(0x42u8, payload_len));
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    fn build_mpf_jpeg(
+        primary_sof: Option<(u16, u16)>,
+        secondary_attr: u32,
+        secondary_jpeg: &[u8],
+    ) -> Vec<u8> {
+        let mpf_tiff_len = 70usize;
+        let app2_seg_len = (2 + 4 + mpf_tiff_len) as u16;
+        let tiff_base = 10usize;
+
+        let mut primary_tail = Vec::new();
+        if let Some((w, h)) = primary_sof {
+            primary_tail.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+            primary_tail.extend_from_slice(&h.to_be_bytes());
+            primary_tail.extend_from_slice(&w.to_be_bytes());
+            primary_tail.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        }
+        primary_tail.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0x11, 0xFF, 0xD9]);
+
+        let preview_abs_off = tiff_base + mpf_tiff_len + primary_tail.len();
+        let preview_rel_off = (preview_abs_off - tiff_base) as u32;
+
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&0xB001u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&2u32.to_le_bytes());
+        tiff.extend_from_slice(&0xB002u16.to_le_bytes());
+        tiff.extend_from_slice(&7u16.to_le_bytes());
+        tiff.extend_from_slice(&32u32.to_le_bytes());
+        tiff.extend_from_slice(&38u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&[0u8; 16]);
+        tiff.extend_from_slice(&secondary_attr.to_le_bytes());
+        tiff.extend_from_slice(&(secondary_jpeg.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&preview_rel_off.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), mpf_tiff_len);
+
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE2];
+        jpg.extend_from_slice(&app2_seg_len.to_be_bytes());
+        jpg.extend_from_slice(b"MPF\0");
+        jpg.extend_from_slice(&tiff);
+        jpg.extend_from_slice(&primary_tail);
+        assert_eq!(jpg.len(), preview_abs_off);
+        jpg.extend_from_slice(secondary_jpeg);
+        jpg
+    }
+
+    #[test]
+    fn rejects_mpf_non_thumbnail_type_codes() {
+        let dir = std::env::temp_dir().join(format!(
+            "rapidselect_mpf_type_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let secondary = make_fake_jpeg(24_000);
+        for (name, attr) in [
+            ("disparity.jpg", 0x0002_0002u32),
+            ("undefined_gainmap.jpg", 0x0000_0000u32),
+            ("primary_dup.jpg", 0x0003_0000u32),
+        ] {
+            let path = dir.join(name);
+            let jpg = build_mpf_jpeg(Some((6000, 4000)), attr, &secondary);
+            fs::write(&path, &jpg).unwrap();
+            assert!(
+                extract_jpeg_mpf_preview(&path).is_none(),
+                "MPF type 0x{attr:08X} must be rejected"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_mpf_preview_with_mismatched_aspect_ratio_and_accepts_compatible() {
+        let dir = std::env::temp_dir().join(format!(
+            "rapidselect_mpf_aspect_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Primary 6000x4000 (3:2) vs square 800x800 (1:1) -> rejected (>15% mismatch)
+        let square_preview = make_fake_jpeg_with_sof(800, 800, 24_000);
+        let bad_path = dir.join("mismatched.jpg");
+        fs::write(
+            &bad_path,
+            build_mpf_jpeg(Some((6000, 4000)), 0x0001_0002, &square_preview),
+        )
+        .unwrap();
+        assert!(extract_jpeg_mpf_preview(&bad_path).is_none());
+
+        // Primary 6000x4000 (3:2) vs rotated 1080x1620 (2:3) -> accepted
+        let rotated_preview = make_fake_jpeg_with_sof(1080, 1620, 24_000);
+        let ok_path = dir.join("compatible_rotated.jpg");
+        fs::write(
+            &ok_path,
+            build_mpf_jpeg(Some((6000, 4000)), 0x0001_0002, &rotated_preview),
+        )
+        .unwrap();
+        let extracted =
+            extract_jpeg_mpf_preview(&ok_path).expect("compatible rotated MPF preview accepted");
+        assert_eq!(extracted.bytes, rotated_preview);
 
         let _ = fs::remove_dir_all(&dir);
     }

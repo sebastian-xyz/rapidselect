@@ -18,6 +18,68 @@ pub struct ExifInfo {
     pub height: Option<u32>,
 }
 
+/// Resolves the effective EXIF orientation from a primary source (e.g. RAW IFD0)
+/// and an embedded fallback (e.g. embedded JPEG preview).
+/// Preserves a non-default primary orientation (2..=8); otherwise falls back to
+/// `embedded_orientation` when valid (1..=8), or `1`.
+pub fn resolve_effective_orientation(primary_orientation: u16, embedded_orientation: u16) -> u16 {
+    if (2..=8).contains(&primary_orientation) {
+        primary_orientation
+    } else if (1..=8).contains(&embedded_orientation) {
+        embedded_orientation
+    } else {
+        1
+    }
+}
+
+impl ExifInfo {
+    /// Returns `true` if any optional EXIF metadata field is currently `None`.
+    pub fn has_missing_fields(&self) -> bool {
+        self.camera.is_none()
+            || self.lens.is_none()
+            || self.focal_length.is_none()
+            || self.aperture.is_none()
+            || self.shutter_speed.is_none()
+            || self.iso.is_none()
+            || self.date_taken.is_none()
+            || self.width.is_none()
+            || self.height.is_none()
+    }
+
+    /// Fills each `None` field from `fallback` without overwriting already-present
+    /// values, and resolves the effective orientation.
+    pub fn merge_missing_from(&mut self, fallback: ExifInfo) {
+        self.orientation = resolve_effective_orientation(self.orientation, fallback.orientation);
+        if self.camera.is_none() {
+            self.camera = fallback.camera;
+        }
+        if self.lens.is_none() {
+            self.lens = fallback.lens;
+        }
+        if self.focal_length.is_none() {
+            self.focal_length = fallback.focal_length;
+        }
+        if self.aperture.is_none() {
+            self.aperture = fallback.aperture;
+        }
+        if self.shutter_speed.is_none() {
+            self.shutter_speed = fallback.shutter_speed;
+        }
+        if self.iso.is_none() {
+            self.iso = fallback.iso;
+        }
+        if self.date_taken.is_none() {
+            self.date_taken = fallback.date_taken;
+        }
+        if self.width.is_none() {
+            self.width = fallback.width;
+        }
+        if self.height.is_none() {
+            self.height = fallback.height;
+        }
+    }
+}
+
 pub(crate) fn format_camera(make: Option<&str>, model: Option<&str>) -> Option<String> {
     let mk = make.map(str::trim).filter(|s| !s.is_empty());
     let md = model.map(str::trim).filter(|s| !s.is_empty());
@@ -260,5 +322,65 @@ mod tests {
 
         let rotated_180 = apply_orientation(img, 3);
         assert_eq!((rotated_180.width(), rotated_180.height()), (4, 2));
+    }
+
+    #[test]
+    fn resolve_effective_orientation_prefers_non_default_primary_and_sanitizes_invalid() {
+        assert_eq!(resolve_effective_orientation(6, 8), 6);
+        assert_eq!(resolve_effective_orientation(1, 8), 8);
+        assert_eq!(resolve_effective_orientation(1, 1), 1);
+        assert_eq!(resolve_effective_orientation(0, 6), 6);
+        assert_eq!(resolve_effective_orientation(9, 3), 3);
+        assert_eq!(resolve_effective_orientation(0, 0), 1);
+        assert_eq!(resolve_effective_orientation(9, 99), 1);
+        assert_eq!(resolve_effective_orientation(1, 0), 1);
+    }
+
+    #[test]
+    fn merge_missing_from_preserves_partial_raw_fields_and_fills_gaps() {
+        let mut primary = ExifInfo {
+            orientation: 1,
+            camera: Some("Canon EOS R5".to_string()),
+            iso: Some("ISO 400".to_string()),
+            ..Default::default()
+        };
+        assert!(primary.has_missing_fields());
+
+        let fallback = ExifInfo {
+            orientation: 8,
+            camera: Some("Embedded Camera".to_string()),
+            lens: Some("RF 50mm F1.2 L USM".to_string()),
+            focal_length: Some("50 mm".to_string()),
+            aperture: Some("f/1.2".to_string()),
+            shutter_speed: Some("1/500 s".to_string()),
+            iso: Some("ISO 800".to_string()),
+            date_taken: Some("2026-12-21 10:00:00".to_string()),
+            width: Some(8192),
+            height: Some(5464),
+        };
+
+        primary.merge_missing_from(fallback);
+        assert!(!primary.has_missing_fields());
+        assert_eq!(primary.orientation, 8);
+        assert_eq!(primary.camera.as_deref(), Some("Canon EOS R5"));
+        assert_eq!(primary.iso.as_deref(), Some("ISO 400"));
+        assert_eq!(primary.lens.as_deref(), Some("RF 50mm F1.2 L USM"));
+        assert_eq!(primary.focal_length.as_deref(), Some("50 mm"));
+        assert_eq!(primary.aperture.as_deref(), Some("f/1.2"));
+        assert_eq!(primary.shutter_speed.as_deref(), Some("1/500 s"));
+        assert_eq!(primary.date_taken.as_deref(), Some("2026-12-21 10:00:00"));
+        assert_eq!(primary.width, Some(8192));
+        assert_eq!(primary.height, Some(5464));
+
+        // Non-default primary orientation (6) must not be overridden by fallback (8)
+        let mut rotated = ExifInfo {
+            orientation: 6,
+            ..Default::default()
+        };
+        rotated.merge_missing_from(ExifInfo {
+            orientation: 8,
+            ..Default::default()
+        });
+        assert_eq!(rotated.orientation, 6);
     }
 }

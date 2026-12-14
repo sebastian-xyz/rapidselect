@@ -13,7 +13,12 @@ import {
   Unlink,
 } from "lucide-react";
 import { useGalleryStore, useVisibleShots } from "../store/useGalleryStore";
-import { buildFilmstripEntries, useSeriesStore, type FilmstripEntry } from "../store/useSeriesStore";
+import {
+  buildFilmstripEntries,
+  useSeriesStore,
+  type FilmstripEntry,
+  type PathSeriesRef,
+} from "../store/useSeriesStore";
 import { useT } from "../i18n";
 import { formatBoundaryTooltip, getSeriesStyle } from "../utils/seriesStyle";
 import {
@@ -21,8 +26,44 @@ import {
   mediaUrl,
   type FilmstripStackMode,
   type SeriesDto,
+  type SeriesKind,
   type Shot,
 } from "../types/gallery";
+
+function collectOverlayKinds(
+  primary: SeriesDto,
+  paths: string[],
+  byId: Record<string, SeriesDto>,
+  membershipsByPath: Record<string, PathSeriesRef[]>,
+  dismissedIds: Record<string, true>,
+): SeriesKind[] {
+  const out: SeriesKind[] = [];
+  const seen = new Set<SeriesKind>([primary.kind]);
+  for (const label of primary.labels ?? []) {
+    if (label !== "similar" && !seen.has(label)) {
+      seen.add(label);
+      out.push(label);
+    }
+  }
+  for (const p of paths) {
+    const refs = membershipsByPath[p];
+    if (!refs) continue;
+    for (const ref of refs) {
+      if (ref.seriesId === primary.id) continue;
+      const other = byId[ref.seriesId];
+      if (!other) continue;
+      const effectiveKind =
+        !other.confirmed && dismissedIds[other.id] && other.kind !== "similar"
+          ? "similar"
+          : other.kind;
+      if (effectiveKind !== "similar" && !seen.has(effectiveKind)) {
+        seen.add(effectiveKind);
+        out.push(effectiveKind);
+      }
+    }
+  }
+  return out;
+}
 
 const loadedStripPaths = new Set<string>();
 
@@ -93,6 +134,7 @@ export function Filmstrip() {
 
   const byId = useSeriesStore((s) => s.byId);
   const byPath = useSeriesStore((s) => s.byPath);
+  const membershipsByPath = useSeriesStore((s) => s.membershipsByPath);
   const dismissedIds = useSeriesStore((s) => s.dismissedIds);
   const pendingClusterSizes = useSeriesStore((s) => s.pendingClusterSizes);
   const presets = useSeriesStore((s) => s.presets);
@@ -116,13 +158,17 @@ export function Filmstrip() {
     if (!ctxMenu) return;
     const onDown = () => setCtxMenu(null);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setCtxMenu(null);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setCtxMenu(null);
+      }
     };
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
   }, [ctxMenu]);
 
@@ -201,17 +247,30 @@ export function Filmstrip() {
             if (entry.kind === "stack") {
               const { series, cover, shots, pickedCount, rejectedCount } = entry;
               const style = getSeriesStyle(series.kind);
+              const overlayKinds = collectOverlayKinds(
+                series,
+                shots.map((s) => s.primaryPath),
+                byId,
+                membershipsByPath,
+                dismissedIds,
+              );
+              const overlayText = overlayKinds
+                .map((k) => getSeriesStyle(k).shortTag || t(getSeriesStyle(k).labelKey))
+                .join("+");
               const badgeLabel = style.shortTag
                 ? `${style.shortTag} ${shots.length}`
                 : String(shots.length);
               const boundaryTip = formatBoundaryTooltip(series.nextBoundary, effectiveCut, t);
               const stackTitle = [
                 `${t(style.labelKey)} (${shots.length})`,
+                overlayKinds.length > 0 ? `${t("seriesOverlayTooltip")} ${overlayText}` : null,
                 series.tooLong ? t("seriesTooLongHint") : null,
                 boundaryTip,
               ]
                 .filter(Boolean)
                 .join(" · ");
+
+              const isStackActive = shots.some((s) => s.id === activeId);
 
               return (
                 <div
@@ -257,6 +316,8 @@ export function Filmstrip() {
                         });
                       }}
                       title={stackTitle}
+                      aria-label={stackTitle}
+                      aria-current={isStackActive ? "true" : undefined}
                       className={`relative w-full h-full rounded-lg overflow-hidden bg-zinc-900 border-2 ${style.border} ${
                         series.confirmed ? "border-solid" : "border-dashed"
                       } hover:brightness-110 transition-all cursor-pointer flex items-center justify-center`}
@@ -265,10 +326,18 @@ export function Filmstrip() {
 
                       {/* Top-left stack count & type badge */}
                       <span
-                        className={`absolute top-1 left-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-semibold ${style.text}`}
+                        className={`absolute top-1 left-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-semibold max-w-[calc(100%-1.5rem)] ${style.text}`}
                       >
-                        <Layers className="w-2.5 h-2.5" />
-                        <span className="tabular-nums">{badgeLabel}</span>
+                        <Layers className="w-2.5 h-2.5 shrink-0" />
+                        <span className="tabular-nums truncate">{badgeLabel}</span>
+                        {overlayKinds.length > 0 && (
+                          <span
+                            title={`${t("seriesOverlayTooltip")} ${overlayText}`}
+                            className="text-sky-300 shrink-0"
+                          >
+                            +{overlayKinds.length === 1 ? overlayText : overlayKinds.length}
+                          </span>
+                        )}
                       </span>
 
                       {series.tooLong && (
@@ -301,6 +370,12 @@ export function Filmstrip() {
             const isActive = shot.id === activeId;
             const dotCls = colorDotClass(shot.colorLabel);
             const style = series ? getSeriesStyle(series.kind) : null;
+            const singleOverlayKinds = series
+              ? collectOverlayKinds(series, [shot.primaryPath], byId, membershipsByPath, dismissedIds)
+              : [];
+            const singleOverlayText = singleOverlayKinds
+              .map((k) => getSeriesStyle(k).shortTag || t(getSeriesStyle(k).labelKey))
+              .join("+");
             const pendingSize = !series ? pendingClusterSizes[shot.primaryPath] : undefined;
             const boundaryTip =
               series && isSeriesEnd
@@ -345,6 +420,7 @@ export function Filmstrip() {
                 )}
 
                 <button
+                  type="button"
                   onClick={() => setActiveId(shot.id)}
                   onContextMenu={(e) => {
                     if (!seriesEnabled) return;
@@ -370,6 +446,8 @@ export function Filmstrip() {
                     });
                   }}
                   title={boundaryTip ? `${shot.displayName} · ${boundaryTip}` : shot.displayName}
+                  aria-label={boundaryTip ? `${shot.displayName} · ${boundaryTip}` : shot.displayName}
+                  aria-current={isActive ? "true" : undefined}
                   className={`relative w-full h-full rounded-lg overflow-hidden bg-zinc-900 border-2 transition-all cursor-pointer flex items-center justify-center ${
                     isActive
                       ? "border-emerald-500 ring-2 ring-emerald-500/40"
@@ -385,9 +463,19 @@ export function Filmstrip() {
                   <StripImage key={shot.previewPath} path={shot.previewPath} alt={shot.displayName} />
 
                   {/* Top-left pair/raw indicator */}
-                  <span className="absolute top-1 left-1 px-1 py-0.2 rounded bg-black/70 text-[9px] font-semibold text-zinc-200">
-                    {shot.isPair ? "R+J" : shot.rawFile ? shot.rawFile.ext : shot.jpgFile?.ext}
-                  </span>
+                  <div className="absolute top-1 left-1 flex items-center gap-0.5 max-w-[calc(100%-1.5rem)]">
+                    <span className="px-1 py-0.2 rounded bg-black/70 text-[9px] font-semibold text-zinc-200 shrink-0">
+                      {shot.isPair ? "R+J" : shot.rawFile ? shot.rawFile.ext : shot.jpgFile?.ext}
+                    </span>
+                    {singleOverlayKinds.length > 0 && (
+                      <span
+                        title={`${t("seriesOverlayTooltip")} ${singleOverlayText}`}
+                        className="px-1 py-0.2 rounded bg-sky-500/30 border border-sky-400/50 text-[8px] font-semibold text-sky-200 truncate"
+                      >
+                        +{singleOverlayKinds.length === 1 ? singleOverlayText : singleOverlayKinds.length}
+                      </span>
+                    )}
+                  </div>
 
                   {/* Top-right flag badge */}
                   {shot.flag === "pick" && (
@@ -440,6 +528,8 @@ export function Filmstrip() {
       {/* Right-click context menu for manual split / merge / set tagging */}
       {ctxMenu && (
         <div
+          role="menu"
+          aria-label={t("seriesMenuTitle")}
           onMouseDown={(e) => e.stopPropagation()}
           style={{ left: `${Math.max(8, ctxMenu.x)}px` }}
           className="fixed bottom-[118px] z-50 w-56 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-panel)] shadow-2xl p-1.5 text-xs space-y-0.5"
@@ -450,11 +540,15 @@ export function Filmstrip() {
             ctxMenu.memberIdx > 0 && (
               <button
                 type="button"
+                role="menuitem"
                 onClick={async () => {
                   const prevPath = ctxMenu.series!.members[ctxMenu.memberIdx! - 1];
                   setCtxMenu(null);
                   if (await splitSeriesAt(prevPath, ctxMenu.shot.primaryPath)) {
                     showToast(t("seriesSplitToast"));
+                  } else {
+                    const err = useSeriesStore.getState().lastError;
+                    if (err) showToast(err);
                   }
                 }}
                 className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left text-[var(--ui-text)] hover:bg-[var(--ui-active)] cursor-pointer"
@@ -467,11 +561,17 @@ export function Filmstrip() {
           {ctxMenu.nextShot && (
             <button
               type="button"
+              role="menuitem"
               onClick={async () => {
                 const { lastPath, nextShot } = ctxMenu;
                 setCtxMenu(null);
-                if (nextShot && (await mergeSeriesPair(lastPath, nextShot.primaryPath))) {
-                  showToast(t("seriesMergedToast"));
+                if (nextShot) {
+                  if (await mergeSeriesPair(lastPath, nextShot.primaryPath)) {
+                    showToast(t("seriesMergedToast"));
+                  } else {
+                    const err = useSeriesStore.getState().lastError;
+                    if (err) showToast(err);
+                  }
                 }
               }}
               className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left text-[var(--ui-text)] hover:bg-[var(--ui-active)] cursor-pointer"
@@ -486,11 +586,15 @@ export function Filmstrip() {
               <div className="my-1 border-t border-[var(--ui-border)]" />
               <button
                 type="button"
+                role="menuitem"
                 onClick={async () => {
                   const members = ctxMenu.series!.members;
                   setCtxMenu(null);
                   const tag = await confirmSeries("hdr", members);
-                  if (tag) showToast(t("seriesConfirmedToast"));
+                  const err = useSeriesStore.getState().lastError;
+                  if (tag && err) showToast(`${t("seriesPartialWriteWarning")}: ${err}`);
+                  else if (tag) showToast(t("seriesConfirmedToast"));
+                  else if (err) showToast(err);
                 }}
                 className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left text-amber-300 hover:bg-[var(--ui-active)] cursor-pointer"
               >
@@ -499,11 +603,15 @@ export function Filmstrip() {
               </button>
               <button
                 type="button"
+                role="menuitem"
                 onClick={async () => {
                   const members = ctxMenu.series!.members;
                   setCtxMenu(null);
                   const tag = await confirmSeries("focusStack", members);
-                  if (tag) showToast(t("seriesConfirmedToast"));
+                  const err = useSeriesStore.getState().lastError;
+                  if (tag && err) showToast(`${t("seriesPartialWriteWarning")}: ${err}`);
+                  else if (tag) showToast(t("seriesConfirmedToast"));
+                  else if (err) showToast(err);
                 }}
                 className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left text-violet-300 hover:bg-[var(--ui-active)] cursor-pointer"
               >
@@ -512,11 +620,15 @@ export function Filmstrip() {
               </button>
               <button
                 type="button"
+                role="menuitem"
                 onClick={async () => {
                   const members = ctxMenu.series!.members;
                   setCtxMenu(null);
                   const tag = await confirmSeries("panorama", members);
-                  if (tag) showToast(t("seriesConfirmedToast"));
+                  const err = useSeriesStore.getState().lastError;
+                  if (tag && err) showToast(`${t("seriesPartialWriteWarning")}: ${err}`);
+                  else if (tag) showToast(t("seriesConfirmedToast"));
+                  else if (err) showToast(err);
                 }}
                 className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left text-sky-300 hover:bg-[var(--ui-active)] cursor-pointer"
               >
@@ -529,11 +641,15 @@ export function Filmstrip() {
           {ctxMenu.series && ctxMenu.series.confirmed && (
             <button
               type="button"
+              role="menuitem"
               onClick={async () => {
                 const tag = ctxMenu.series!.id;
                 setCtxMenu(null);
-                await dissolveSeries(tag);
-                showToast(t("seriesDissolvedToast"));
+                const ok = await dissolveSeries(tag);
+                const err = useSeriesStore.getState().lastError;
+                if (!ok) showToast(err ?? t("seriesPartialWriteWarning"));
+                else if (err) showToast(`${t("seriesPartialWriteWarning")}: ${err}`);
+                else showToast(t("seriesDissolvedToast"));
               }}
               className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left text-rose-300 hover:bg-[var(--ui-active)] cursor-pointer"
             >

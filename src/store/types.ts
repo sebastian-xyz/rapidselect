@@ -11,12 +11,25 @@ import type {
   SidecarSummary,
   SortBy,
   StatusFilter,
+  TrashTargetMember,
   ViewMode,
 } from "../types/gallery";
 
+export interface UndoPathSnapshot {
+  path: string;
+  prevFlag: ImageFlag | null;
+  nextFlag: ImageFlag | null;
+  prevRating: number;
+  nextRating: number;
+  prevColor: string | null;
+  nextColor: string | null;
+}
+
 export interface UndoItem {
   shotId: string;
+  primaryPath: string;
   paths: string[];
+  perPath?: UndoPathSnapshot[];
   prevFlag: ImageFlag | null;
   nextFlag: ImageFlag | null;
   prevRating: number;
@@ -33,6 +46,8 @@ export interface UndoEntry {
 export interface ScanFolderResponse {
   folderPath: string;
   shots: Shot[];
+  sourceGeneration?: number;
+  warnings?: string[];
 }
 
 export interface OpenImmichResponse {
@@ -40,6 +55,7 @@ export interface OpenImmichResponse {
   albumId: string | null;
   shots: Shot[];
   generation: number;
+  sourceGeneration?: number;
   totalMetadataTargets: number;
 }
 
@@ -47,6 +63,7 @@ export interface ImmichMetadataBatchEvent {
   generation: number;
   updates: ImmichMetadataUpdate[];
   done: boolean;
+  failedCount?: number;
 }
 
 export interface CullingActions {
@@ -67,23 +84,26 @@ export interface CullingActions {
   ) => Promise<void>;
   rejectRestOfSeries: (seriesId?: string) => Promise<void>;
   requestDeleteForActive: () => Promise<void>;
-  requestDeleteAllRejected: () => void;
-  confirmPendingDelete: () => Promise<void>;
+  requestDeleteAllRejected: () => Promise<void>;
+  confirmPendingDelete: (expectedOpId?: number | null) => Promise<void>;
   cancelPendingDelete: () => void;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
 }
 
 export interface GalleryState extends CullingActions {
+  initialized: boolean;
   sourceMode: "local" | "immich";
   folderPath: string | null;
   immichSource: ImmichSourceFilter | null;
   immichSourceLabel: string | null;
   immichAlbumId: string | null;
   immichGeneration: number;
+  sourceGeneration: number | null;
   immichSyncingMetadata: boolean;
   shots: Shot[];
   loading: boolean;
+  deleting: boolean;
   error: string | null;
   toast: string | null;
 
@@ -111,6 +131,10 @@ export interface GalleryState extends CullingActions {
   showBatch: boolean;
   showImmichBrowser: boolean;
   pendingDeleteShots: Shot[];
+  pendingDeleteExtraMembers: TrashTargetMember[];
+  pendingDeleteResolvedPaths: string[];
+  pendingDeleteGeneration: number | null;
+  pendingDeleteOpId: number | null;
 
   settings: AppSettings;
   rapidrawInfo: RapidRawDetection | null;
@@ -124,13 +148,17 @@ export interface GalleryState extends CullingActions {
   openImmichSource: (filter: ImmichSourceFilter, clearCache?: boolean) => Promise<void>;
   refreshImmichSource: () => Promise<void>;
   closeImmichSession: () => void;
-  markImmichPathsMutated: (paths: string[]) => void;
+  cancelPendingImmichSession: () => void;
+  markImmichPathsMutated: (paths: string[]) => boolean[];
+  unmarkImmichPathsMutated: (paths: string[]) => void;
   applyImmichMetadataBatch: (
     generation: number,
     updates: ImmichMetadataUpdate[],
     done: boolean,
+    failedCount?: number,
   ) => void;
   removeShotsLocally: (shotIds: string[]) => void;
+  applyImmichAlbumRemovals: (succeededPaths: string[]) => void;
   refreshFolderSilently: (path: string) => Promise<void>;
   applyExternalSidecar: (imagePath: string, summary: SidecarSummary) => void;
   setViewMode: (mode: ViewMode) => Promise<void>;
@@ -163,7 +191,7 @@ export interface GalleryState extends CullingActions {
   setShowBatch: (open: boolean) => void;
   setShowImmichBrowser: (open: boolean) => void;
 
-  saveSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  saveSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
   toggleSubfolders: () => Promise<void>;
   refreshRapidRawDetection: () => Promise<void>;
   refreshImmichStatus: () => Promise<void>;

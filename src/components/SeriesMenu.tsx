@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
 import {
+  AlertTriangle,
   GalleryHorizontalEnd,
   Layers,
   Loader2,
@@ -23,14 +24,13 @@ export function SeriesMenu() {
   const t = useT();
   const settings = useGalleryStore((s) => s.settings);
   const saveSettings = useGalleryStore((s) => s.saveSettings);
-  const viewMode = useGalleryStore((s) => s.viewMode);
-  const activeId = useGalleryStore((s) => s.activeId);
-  const shots = useGalleryStore((s) => s.shots);
   const showToast = useGalleryStore((s) => s.showToast);
+  const setSeriesFilter = useGalleryStore((s) => s.setSeriesFilter);
 
   const presets = useSeriesStore((s) => s.presets);
   const analyzing = useSeriesStore((s) => s.analyzing);
   const byId = useSeriesStore((s) => s.byId);
+  const warnings = useSeriesStore((s) => s.warnings);
   const sessionProfile = useSeriesStore((s) => s.sessionProfile);
   const sessionOverrides = useSeriesStore((s) => s.sessionOverrides);
   const setSessionConfig = useSeriesStore((s) => s.setSessionConfig);
@@ -38,8 +38,18 @@ export function SeriesMenu() {
   const startAnalysis = useSeriesStore((s) => s.startAnalysis);
   const resetSeries = useSeriesStore((s) => s.reset);
 
+  const panelId = useId();
+  const cutId = `${panelId}-cut`;
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  const closeMenu = (restoreFocus: boolean) => {
+    setOpen(false);
+    if (restoreFocus) {
+      triggerRef.current?.focus({ preventScroll: true });
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -48,20 +58,25 @@ export function SeriesMenu() {
         setOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (open && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu(true);
+    }
+  };
+
+  const handleBlur = (e: FocusEvent<HTMLDivElement>) => {
+    if (open && !rootRef.current?.contains(e.relatedTarget as Node | null)) {
+      setOpen(false);
+    }
+  };
 
   const seriesEnabled = settings.seriesEnabled ?? true;
   const stackMode: FilmstripStackMode = settings.filmstripStackMode ?? "collapsed";
@@ -72,6 +87,8 @@ export function SeriesMenu() {
     [presets, effectiveProfile],
   );
   const currentCut = effectiveOverrides.cut ?? preset?.cut ?? 0.35;
+  const panoGraphEnabled =
+    effectiveOverrides.panoGraphEnabled ?? preset?.panoGraphEnabled ?? true;
   const hasSessionChange = sessionProfile !== null || sessionOverrides !== null;
 
   const seriesCount = useMemo(
@@ -80,27 +97,34 @@ export function SeriesMenu() {
   );
 
   const handleToggleEnabled = async (next: boolean) => {
-    await saveSettings({ seriesEnabled: next });
+    const ok = await saveSettings({ seriesEnabled: next });
+    if (!ok) return;
+    const live = useGalleryStore.getState();
     if (next) {
-      const activeShot = shots.find((s) => s.id === activeId);
-      await startAnalysis(activeShot?.primaryPath ?? null, viewMode);
+      const activeShot = live.shots.find((s) => s.id === live.activeId);
+      await startAnalysis(activeShot?.primaryPath ?? null, live.viewMode);
     } else {
+      if (live.seriesFilter !== "all") {
+        setSeriesFilter("all");
+      }
       resetSeries();
     }
   };
 
   const handleToggleStackMode = async (mode: FilmstripStackMode) => {
-    await saveSettings({ filmstripStackMode: mode });
+    const ok = await saveSettings({ filmstripStackMode: mode });
+    if (!ok) return;
     showToast(
       t(mode === "collapsed" ? "seriesStackModeCollapsedToast" : "seriesStackModeExpandedToast"),
     );
   };
 
   const handleSaveAsDefault = async () => {
-    await saveSettings({
+    const ok = await saveSettings({
       shootingProfile: effectiveProfile,
       seriesOverrides: effectiveOverrides,
     });
+    if (!ok) return;
     clearSessionConfig({
       ...settings,
       shootingProfile: effectiveProfile,
@@ -110,12 +134,16 @@ export function SeriesMenu() {
   };
 
   return (
-    <div ref={rootRef} className="relative">
+    <div ref={rootRef} onKeyDown={handleKeyDown} onBlur={handleBlur} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
         title={t("seriesMenuTitle")}
         aria-label={t("seriesMenuTitle")}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
         className={`relative flex items-center gap-1 px-2 py-1.5 rounded-md border transition-colors cursor-pointer ${
           seriesEnabled && (seriesCount > 0 || open)
             ? "bg-teal-500/15 border-teal-500/50 text-teal-400"
@@ -133,7 +161,12 @@ export function SeriesMenu() {
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full mt-1.5 w-72 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-panel)] shadow-2xl p-3.5 space-y-3.5 z-50 text-xs">
+        <div
+          id={panelId}
+          role="dialog"
+          aria-label={t("seriesMenuTitle")}
+          className="absolute right-0 top-full mt-1.5 w-72 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-panel)] shadow-2xl p-3.5 space-y-3.5 z-50 text-xs"
+        >
           {/* Header + Enable switch */}
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-semibold text-[11px] uppercase tracking-wider text-[var(--ui-text-muted)]">
@@ -142,6 +175,7 @@ export function SeriesMenu() {
             </div>
             <input
               type="checkbox"
+              aria-label={t("seriesToggleEnabled")}
               checked={seriesEnabled}
               onChange={(e) => void handleToggleEnabled(e.target.checked)}
               title={t("seriesToggleEnabled")}
@@ -220,15 +254,16 @@ export function SeriesMenu() {
               {/* Live Sensitivity Slider (O(n) instant cut replay) */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="inline-flex items-center gap-1 text-[var(--ui-text-muted)]">
+                  <label htmlFor={cutId} className="inline-flex items-center gap-1 text-[var(--ui-text-muted)]">
                     <SlidersHorizontal className="w-3 h-3" />
                     {t("seriesSensitivity")}
-                  </span>
+                  </label>
                   <span className="font-mono text-[var(--ui-text)] tabular-nums">
                     {currentCut.toFixed(2)}
                   </span>
                 </div>
                 <input
+                  id={cutId}
                   type="range"
                   min={0.05}
                   max={0.85}
@@ -247,6 +282,45 @@ export function SeriesMenu() {
                   <span>{t("seriesSensitivityLoose")}</span>
                 </div>
               </div>
+
+              {/* Panorama graph rollout toggle */}
+              <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--ui-text-muted)] cursor-pointer select-none">
+                <span>{t("seriesPanoGraphLabel")}</span>
+                <input
+                  type="checkbox"
+                  checked={panoGraphEnabled}
+                  onChange={(e) =>
+                    setSessionConfig(effectiveProfile, {
+                      ...effectiveOverrides,
+                      panoGraphEnabled: e.target.checked,
+                    })
+                  }
+                  className="accent-teal-500 cursor-pointer"
+                />
+              </label>
+
+              {/* Warnings / notices from analysis or partial tag writes */}
+              {warnings.length > 0 && (
+                <div
+                  title={warnings.join("\n")}
+                  className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 space-y-1 text-[10px] text-amber-200"
+                >
+                  <div className="flex items-center gap-1 font-semibold text-amber-300">
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>{t("seriesWarningsTitle")}</span>
+                  </div>
+                  <ul className="space-y-0.5 list-disc list-inside text-amber-100/90">
+                    {warnings.slice(0, 3).map((w, idx) => (
+                      <li key={idx} className="truncate">
+                        {w}
+                      </li>
+                    ))}
+                    {warnings.length > 3 && (
+                      <li className="list-none text-amber-300/80">+{warnings.length - 3}</li>
+                    )}
+                  </ul>
+                </div>
+              )}
 
               {/* Footer status + Save as default */}
               <div className="pt-2 border-t border-[var(--ui-border)] space-y-2 text-[11px] text-[var(--ui-text-muted)]">

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds RapidSelect Linux release artifacts (AppImage, .deb, .rpm, portable .tar.gz)
-# and writes SHA-256 checksums into release-artifacts/v<version>/linux/.
+# and writes manifest-only SHA-256 checksums into release-artifacts/v<version>/linux/<arch>/.
 
 set -euo pipefail
 
@@ -12,7 +12,7 @@ BUNDLES="appimage,deb,rpm"
 TARGET_TRIPLE=""
 OUT_DIR=""
 SKIP_CHECKS=0
-STRICT_AUDIT=0
+STRICT_AUDIT=1
 MAKE_TARBALL=1
 INSTALL_MODE="ask" # ask | yes | no
 
@@ -21,16 +21,17 @@ usage() {
 Usage: scripts/build-release-linux.sh [options]
 
 Options:
-  --bundles <list>   Comma-separated Tauri bundles (default: appimage,deb,rpm)
-                     Examples: deb,rpm | appimage | all
-  --target <triple>  Rust target triple (default: host, e.g. x86_64-unknown-linux-gnu)
-  --out <dir>        Custom output directory (default: release-artifacts/v<ver>/linux)
-  --install          Install locally into ~/.local/bin, ~/.local/share/applications & ~/.local/share/icons without prompting
-  --no-install       Skip the local installation prompt at the end
-  --no-tarball       Skip building the portable .tar.gz archive
-  --skip-checks      Skip unit tests, clippy, and dependency audit before building
-  --strict-audit     Fail release build if scripts/audit-deps.sh reports advisories
-  -h, --help         Show this help
+  --bundles <list>        Comma-separated Tauri bundles (default: appimage,deb,rpm)
+                          Examples: deb,rpm | appimage | all | none
+  --target <triple>       Rust target triple (default: host, e.g. x86_64-unknown-linux-gnu)
+  --out <dir>             Custom output directory (default: release-artifacts/v<ver>/linux/<arch>)
+  --install               Install locally into ~/.local/bin, ~/.local/share/applications & ~/.local/share/icons without prompting
+  --no-install            Skip the local installation prompt at the end
+  --no-tarball            Skip building the portable .tar.gz archive
+  --skip-checks           Skip unit tests, clippy, and dependency audit before building
+  --strict-audit          Fail release build if scripts/audit-deps.sh fails (default)
+  --allow-audit-warnings  Continue if scripts/audit-deps.sh fails (local development only)
+  -h, --help              Show this help
 EOF
 }
 
@@ -71,6 +72,10 @@ while [ "$#" -gt 0 ]; do
       STRICT_AUDIT=1
       shift
       ;;
+    --allow-audit-warnings)
+      STRICT_AUDIT=0
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -87,11 +92,18 @@ fi
 
 cd "$RS_ROOT_DIR"
 
-rs_require_cmd node "Install Node.js 20+."
-rs_require_cmd npm "Install npm."
-rs_require_cmd cargo "Install Rust via rustup."
-rs_require_cmd rustc "Install Rust via rustup."
+rs_require_cmd node "Install Node.js 22.12+ (or 24+)."
+rs_require_cmd npm "Install npm 10.9+."
+rs_require_cmd cargo "Install Rust 1.92+ via rustup."
+rs_require_cmd rustc "Install Rust 1.92+ via rustup."
 rs_require_cmd pkg-config "Install pkg-config / pkgconf."
+rs_verify_toolchains
+
+PARSED_BUNDLES="$(rs_parse_bundles "$BUNDLES" "appimage,deb,rpm")"
+if [ -z "$PARSED_BUNDLES" ] && [ "$MAKE_TARBALL" -eq 0 ]; then
+  rs_die "Nothing to build: --bundles none cannot be combined with --no-tarball."
+fi
+NORMALIZED_BUNDLES_CSV="$(printf '%s\n' "$PARSED_BUNDLES" | paste -sd, -)"
 
 # Check required GTK / WebKit2GTK development headers early
 missing_pkgs=()
@@ -115,8 +127,8 @@ else
   ARCH_LABEL="$HOST_ARCH"
 fi
 
-OUT_DIR="${OUT_DIR:-${RS_ROOT_DIR}/release-artifacts/v${VERSION}/linux}"
-rs_log "Building RapidSelect v${VERSION} for Linux (${ARCH_LABEL}, bundles: ${BUNDLES})"
+OUT_DIR="${OUT_DIR:-${RS_ROOT_DIR}/release-artifacts/v${VERSION}/linux/${ARCH_LABEL}}"
+rs_log "Building RapidSelect v${VERSION} for Linux (${ARCH_LABEL}, bundles: ${NORMALIZED_BUNDLES_CSV:-none})"
 
 rs_ensure_node_modules
 
@@ -126,19 +138,6 @@ else
   rs_warn "Skipping tests, clippy, and dependency audit (--skip-checks)."
 fi
 
-# Prevent linuxdeploy strip failures on modern ELF (.relr.dyn on Fedora/Arch)
-# and allow AppImage packaging inside containers / hosts without libfuse2.
-export NO_STRIP="${NO_STRIP:-1}"
-export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
-
-TAURI_ARGS=(build --bundles "$BUNDLES")
-if [ -n "$TARGET_TRIPLE" ]; then
-  TAURI_ARGS+=(--target "$TARGET_TRIPLE")
-fi
-
-rs_log "Running Tauri release build..."
-"${RS_ROOT_DIR}/node_modules/.bin/tauri" "${TAURI_ARGS[@]}" -- --locked
-
 if [ -n "$TARGET_TRIPLE" ]; then
   RELEASE_DIR="${RS_ROOT_DIR}/src-tauri/target/${TARGET_TRIPLE}/release"
 else
@@ -146,30 +145,72 @@ else
 fi
 BUNDLE_DIR="${RELEASE_DIR}/bundle"
 
-mkdir -p "$OUT_DIR"
-rm -f "${OUT_DIR}"/*.AppImage "${OUT_DIR}"/*.deb "${OUT_DIR}"/*.rpm "${OUT_DIR}"/*.tar.gz
+# Clean prior Tauri bundle outputs so stale older versions can never be copied into this release.
+rs_log "Cleaning previous Tauri bundle outputs in ${BUNDLE_DIR}..."
+rm -rf "${BUNDLE_DIR}/appimage" "${BUNDLE_DIR}/deb" "${BUNDLE_DIR}/rpm"
 
-copy_matches() {
+# Prevent linuxdeploy strip failures on modern ELF (.relr.dyn on Fedora/Arch)
+# and allow AppImage packaging inside containers / hosts without libfuse2.
+export NO_STRIP="${NO_STRIP:-1}"
+export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+
+if [ -n "$NORMALIZED_BUNDLES_CSV" ]; then
+  TAURI_ARGS=(build --bundles "$NORMALIZED_BUNDLES_CSV")
+else
+  TAURI_ARGS=(build --no-bundle)
+fi
+if [ -n "$TARGET_TRIPLE" ]; then
+  TAURI_ARGS+=(--target "$TARGET_TRIPLE")
+fi
+
+rs_log "Running Tauri release build..."
+"${RS_ROOT_DIR}/node_modules/.bin/tauri" "${TAURI_ARGS[@]}" -- --locked
+
+mkdir -p "$(dirname "$OUT_DIR")"
+ARTIFACT_STAGE_DIR="$(mktemp -d "$(dirname "$OUT_DIR")/.rapidselect-stage.XXXXXX")"
+TAR_STAGE_DIR=""
+cleanup_linux_stage() {
+  if [ -n "$TAR_STAGE_DIR" ]; then
+    rm -rf "$TAR_STAGE_DIR"
+  fi
+  if [ -n "$ARTIFACT_STAGE_DIR" ]; then
+    rm -rf "$ARTIFACT_STAGE_DIR"
+  fi
+  return 0
+}
+trap cleanup_linux_stage EXIT
+
+ARTIFACT_MANIFEST=()
+
+stage_bundle_matches() {
   local pattern_dir="$1"
   local ext="$2"
   [ -d "$pattern_dir" ] || return 0
-  local found
+  local found base
   while IFS= read -r -d '' found; do
-    cp -f "$found" "$OUT_DIR/"
+    base="$(basename "$found")"
+    cp -f "$found" "${ARTIFACT_STAGE_DIR}/${base}"
+    ARTIFACT_MANIFEST+=("$base")
   done < <(find "$pattern_dir" -maxdepth 1 -type f -name "*.${ext}" -print0)
 }
 
-copy_matches "${BUNDLE_DIR}/appimage" "AppImage"
-copy_matches "${BUNDLE_DIR}/deb" "deb"
-copy_matches "${BUNDLE_DIR}/rpm" "rpm"
+if rs_bundle_enabled "appimage" "$PARSED_BUNDLES"; then
+  stage_bundle_matches "${BUNDLE_DIR}/appimage" "AppImage"
+fi
+if rs_bundle_enabled "deb" "$PARSED_BUNDLES"; then
+  stage_bundle_matches "${BUNDLE_DIR}/deb" "deb"
+fi
+if rs_bundle_enabled "rpm" "$PARSED_BUNDLES"; then
+  stage_bundle_matches "${BUNDLE_DIR}/rpm" "rpm"
+fi
 
-# Portable tarball for immutable distros (e.g. Fedora Silverblue/Atomic) & manual installs
-if [ "$MAKE_TARBALL" -eq 1 ] && [ -x "${RELEASE_DIR}/rapidselect" ]; then
+# Portable reproducible tarball for immutable distros (e.g. Fedora Silverblue/Atomic) & manual installs
+if [ "$MAKE_TARBALL" -eq 1 ]; then
+  [ -x "${RELEASE_DIR}/rapidselect" ] || rs_die "Release binary not found at ${RELEASE_DIR}/rapidselect."
   TAR_NAME="RapidSelect_${VERSION}_linux_${ARCH_LABEL}.tar.gz"
-  STAGE_DIR="$(mktemp -d)"
-  trap 'rm -rf "$STAGE_DIR"' EXIT
+  TAR_STAGE_DIR="$(mktemp -d)"
 
-  PKG_DIR="${STAGE_DIR}/RapidSelect-${VERSION}-linux-${ARCH_LABEL}"
+  PKG_DIR="${TAR_STAGE_DIR}/RapidSelect-${VERSION}-linux-${ARCH_LABEL}"
   mkdir -p "$PKG_DIR"
   cp "${RELEASE_DIR}/rapidselect" "${PKG_DIR}/rapidselect"
   chmod 0755 "${PKG_DIR}/rapidselect"
@@ -178,10 +219,20 @@ if [ "$MAKE_TARBALL" -eq 1 ] && [ -x "${RELEASE_DIR}/rapidselect" ]; then
   [ -f "${RS_ROOT_DIR}/packaging/rapidselect.desktop" ] && cp "${RS_ROOT_DIR}/packaging/rapidselect.desktop" "${PKG_DIR}/"
   [ -f "${RS_ROOT_DIR}/src-tauri/icons/icon.png" ] && cp "${RS_ROOT_DIR}/src-tauri/icons/icon.png" "${PKG_DIR}/rapidselect.png"
 
-  tar -czf "${OUT_DIR}/${TAR_NAME}" -C "$STAGE_DIR" "RapidSelect-${VERSION}-linux-${ARCH_LABEL}"
+  rs_create_reproducible_tar_gz \
+    "$TAR_STAGE_DIR" \
+    "RapidSelect-${VERSION}-linux-${ARCH_LABEL}" \
+    "${ARTIFACT_STAGE_DIR}/${TAR_NAME}"
+  ARTIFACT_MANIFEST+=("$TAR_NAME")
 fi
 
-rs_write_checksums "$OUT_DIR" "SHA256SUMS-linux-${ARCH_LABEL}.txt"
+if [ "${#ARTIFACT_MANIFEST[@]}" -eq 0 ]; then
+  rs_die "No Linux release artifacts were produced."
+fi
+
+rs_write_checksums "$ARTIFACT_STAGE_DIR" "SHA256SUMS-linux-${ARCH_LABEL}.txt" "${ARTIFACT_MANIFEST[@]}"
+rs_publish_staged_dir "$ARTIFACT_STAGE_DIR" "$OUT_DIR"
+ARTIFACT_STAGE_DIR=""
 
 rs_log "Linux release artifacts ready in ${OUT_DIR}:"
 ls -lh "$OUT_DIR"

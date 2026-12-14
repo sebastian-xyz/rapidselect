@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use super::capture::CaptureInfo;
 use super::cluster::RawSeries;
 use super::config::SeriesConfig;
-use super::distance::{DistCache, SeriesItem, gap_s, visual_distance};
+use super::distance::{DistCache, SeriesItem, gap_s};
 use super::features::ImageFeatures;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,14 +39,26 @@ impl SeriesKind {
     }
 }
 
-pub fn classify_series(
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesScores {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_stack: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panorama: Option<f32>,
+}
+
+/// Evaluates HDR, FocusStack, and Panorama scores independently without early returns.
+pub fn evaluate_series_scores(
     items: &[SeriesItem],
     series: &RawSeries,
     cfg: &SeriesConfig,
     dist_cache: Option<&DistCache>,
-) -> (SeriesKind, f32) {
+) -> SeriesScores {
     if series.members.len() < 2 {
-        return (SeriesKind::Similar, 1.0);
+        return SeriesScores::default();
     }
 
     let caps: Vec<CaptureInfo> = series.members.iter().map(|&i| items[i].cap).collect();
@@ -56,61 +68,90 @@ pub fn classify_series(
         .map(|&i| items[i].feat.as_deref())
         .collect();
     let shifts = adjacent_shifts(items, &series.members, cfg, dist_cache);
+    let has_unknown_shift = shifts.iter().any(|s| s.is_none());
     let max_shift = shifts
         .iter()
+        .flatten()
         .map(|&(dx, dy)| dx.abs().max(dy.abs()))
         .fold(0.0f32, f32::max);
 
-    if cfg.detect_hdr
-        && let Some(conf) = hdr_score(&caps, &feats, max_shift, cfg)
-    {
-        return (SeriesKind::Hdr, conf);
-    }
+    let hdr = if cfg.detect_hdr {
+        hdr_score(&caps, &feats, max_shift, has_unknown_shift, cfg)
+    } else {
+        None
+    };
 
-    if cfg.detect_focus_stack
-        && let Some(conf) = focus_stack_score(&caps, &feats, max_shift, cfg)
-    {
-        return (SeriesKind::FocusStack, conf);
-    }
+    let focus_stack = if cfg.detect_focus_stack {
+        focus_stack_score(&caps, &feats, max_shift, has_unknown_shift, cfg)
+    } else {
+        None
+    };
 
-    if cfg.detect_panorama
-        && let Some(conf) = panorama_score(&caps, &shifts)
-    {
-        return (SeriesKind::Panorama, conf);
-    }
+    let panorama = if cfg.detect_panorama {
+        panorama_score(&caps, &shifts)
+    } else {
+        None
+    };
 
-    (SeriesKind::Similar, 1.0)
+    SeriesScores {
+        hdr,
+        focus_stack,
+        panorama,
+    }
+}
+
+/// Returns all scored labels in order `[Hdr, FocusStack, Panorama]`, or `vec![primary]` if none scored.
+pub fn independent_labels(scores: SeriesScores, primary: SeriesKind) -> Vec<SeriesKind> {
+    let mut labels = Vec::with_capacity(3);
+    if scores.hdr.is_some() {
+        labels.push(SeriesKind::Hdr);
+    }
+    if scores.focus_stack.is_some() {
+        labels.push(SeriesKind::FocusStack);
+    }
+    if scores.panorama.is_some() {
+        labels.push(SeriesKind::Panorama);
+    }
+    if labels.is_empty() {
+        labels.push(primary);
+    }
+    labels
+}
+
+pub fn classify_series(
+    items: &[SeriesItem],
+    series: &RawSeries,
+    cfg: &SeriesConfig,
+    dist_cache: Option<&DistCache>,
+) -> (SeriesKind, f32) {
+    let scores = evaluate_series_scores(items, series, cfg, dist_cache);
+    if let Some(conf) = scores.hdr {
+        (SeriesKind::Hdr, conf)
+    } else if let Some(conf) = scores.focus_stack {
+        (SeriesKind::FocusStack, conf)
+    } else if let Some(conf) = scores.panorama {
+        (SeriesKind::Panorama, conf)
+    } else {
+        (SeriesKind::Similar, 1.0)
+    }
 }
 
 /// Computes normalized translation shifts `(dx, dy)` between consecutive members `(a -> b)`.
-/// Reuses cached pairwise distances when available (zero extra FFT cost).
+/// Reuses cached pairwise evidence when available (zero extra FFT cost), returning `None`
+/// when visual alignment is `Unknown` (e.g. missing features).
 fn adjacent_shifts(
     items: &[SeriesItem],
     members: &[usize],
     cfg: &SeriesConfig,
     dist_cache: Option<&DistCache>,
-) -> Vec<(f32, f32)> {
+) -> Vec<Option<(f32, f32)>> {
     let mut shifts = Vec::with_capacity(members.len().saturating_sub(1));
     for w in members.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let key = (a.min(b), a.max(b));
-        let mut shift = if let Some(cached) = dist_cache.and_then(|dc| dc.pairs.get(&key)) {
-            cached.shift
-        } else if let (Some(fa), Some(fb)) = (items[a].feat.as_deref(), items[b].feat.as_deref()) {
-            let exp_shift = items[a].cap.is_auto_bracket()
-                || items[b].cap.is_auto_bracket()
-                || items[a]
-                    .cap
-                    .relative_ev_diff(&items[b].cap)
-                    .is_some_and(|d| d.abs() >= 0.3);
-            visual_distance(&fa.thumb, &fb.thumb, exp_shift, cfg.max_shift, None, None).shift
-        } else {
-            (0.0, 0.0)
-        };
-        if a > b {
-            shift = (-shift.0, -shift.1);
-        }
-        shifts.push(shift);
+        let evidence = dist_cache
+            .and_then(|dc| dc.get_pair_directed(a, b))
+            .unwrap_or_else(|| DistCache::pair_uncached(items, a, b, cfg));
+        shifts.push(evidence.shift);
     }
     shifts
 }
@@ -119,9 +160,10 @@ fn hdr_score(
     caps: &[CaptureInfo],
     feats: &[Option<&ImageFeatures>],
     max_shift: f32,
+    has_unknown_shift: bool,
     cfg: &SeriesConfig,
 ) -> Option<f32> {
-    if caps.len() < 2 {
+    if caps.len() < 2 || has_unknown_shift {
         return None;
     }
 
@@ -188,24 +230,32 @@ fn hdr_score(
         }
     }
 
-    // Luminance plausibility gate: lower EV100 (more light reaching sensor) => brighter preview
+    // Luminance plausibility gate: lower EV100 (more light reaching sensor) => brighter preview.
+    // Sort by rel_ev ascending in O(k log k) and scan with a two-pointer prefix minimum so
+    // any pair with rel_ev[a] < rel_ev[b] - 0.5 and mean_luma[a] + 3.0 < mean_luma[b] is caught
+    // identically to the O(k^2) check (RS-089).
+    let mut luma_entries: Vec<(f32, f32)> = Vec::with_capacity(caps.len());
     let mut all_have_luma = true;
-    let mut consistent = true;
-    for a in 0..caps.len() {
-        let Some(fa) = feats[a] else {
+    for (i, feat) in feats.iter().enumerate() {
+        if let Some(f) = feat {
+            luma_entries.push((rel_evs[i], f.mean_luma));
+        } else {
             all_have_luma = false;
-            continue;
-        };
-        for b in 0..caps.len() {
-            let Some(fb) = feats[b] else {
-                all_have_luma = false;
-                continue;
-            };
-            // If `a` is significantly brighter exposure than `b` (rel_evs[a] < rel_evs[b] - 0.5),
-            // we expect `fa.mean_luma >= fb.mean_luma - 3.0`.
-            if rel_evs[a] < rel_evs[b] - 0.5 && fa.mean_luma + 3.0 < fb.mean_luma {
-                consistent = false;
-            }
+        }
+    }
+    luma_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut consistent = true;
+    let mut left = 0usize;
+    let mut min_bright_luma = f32::INFINITY;
+    for &(ev_b, luma_b) in &luma_entries {
+        while left < luma_entries.len() && luma_entries[left].0 < ev_b - 0.5 {
+            min_bright_luma = min_bright_luma.min(luma_entries[left].1);
+            left += 1;
+        }
+        if min_bright_luma + 3.0 < luma_b {
+            consistent = false;
+            break;
         }
     }
 
@@ -226,9 +276,10 @@ fn focus_stack_score(
     caps: &[CaptureInfo],
     feats: &[Option<&ImageFeatures>],
     max_shift: f32,
+    has_unknown_shift: bool,
     cfg: &SeriesConfig,
 ) -> Option<f32> {
-    if caps.len() < 3 {
+    if caps.len() < 3 || has_unknown_shift {
         return None;
     }
     if max_shift > 0.08 {
@@ -275,8 +326,8 @@ fn focus_stack_score(
 
 /// Detects deliberate horizontal or vertical panorama sweeps (3+ frames with consistent lens
 /// settings, monotonic shift along one dominant axis, and low cross-axis wobble).
-fn panorama_score(caps: &[CaptureInfo], shifts: &[(f32, f32)]) -> Option<f32> {
-    if caps.len() < 3 || shifts.len() != caps.len() - 1 {
+fn panorama_score(caps: &[CaptureInfo], shifts: &[Option<(f32, f32)>]) -> Option<f32> {
+    if caps.len() < 3 || shifts.len() != caps.len() - 1 || shifts.iter().any(|s| s.is_none()) {
         return None;
     }
 
@@ -303,8 +354,8 @@ fn panorama_score(caps: &[CaptureInfo], shifts: &[(f32, f32)]) -> Option<f32> {
         return None;
     }
 
-    let sum_dx: f32 = shifts.iter().map(|s| s.0).sum();
-    let sum_dy: f32 = shifts.iter().map(|s| s.1).sum();
+    let sum_dx: f32 = shifts.iter().flatten().map(|s| s.0).sum();
+    let sum_dy: f32 = shifts.iter().flatten().map(|s| s.1).sum();
     let horizontal = sum_dx.abs() >= sum_dy.abs();
     let total_main = if horizontal {
         sum_dx.abs()
@@ -324,7 +375,7 @@ fn panorama_score(caps: &[CaptureInfo], shifts: &[(f32, f32)]) -> Option<f32> {
     let mut sum_abs_main = 0.0f32;
     let mut sum_abs_cross = 0.0f32;
 
-    for &(dx, dy) in shifts {
+    for &(dx, dy) in shifts.iter().flatten() {
         let (main, cross) = if horizontal { (dx, dy) } else { (dy, dx) };
         let directed = main * dir;
         // Reject reversing sweeps (back-and-forth jitter is not a panorama)
@@ -415,7 +466,8 @@ pub fn compute_sharpness_metrics(
 }
 
 /// Computes cumulative normalized `(dx, dy)` translation shifts relative to `member_indices[0]`
-/// for auto-aligned zoomed comparison in the UI.
+/// for auto-aligned zoomed comparison in the UI. Returns an empty map if any adjacent shift
+/// is `Unknown` (`None`).
 pub fn compute_member_shifts(
     items: &[SeriesItem],
     member_indices: &[usize],
@@ -427,13 +479,19 @@ pub fn compute_member_shifts(
     }
 
     let adj = adjacent_shifts(items, member_indices, cfg, dist_cache);
+    if adj.iter().any(|s| s.is_none()) {
+        return HashMap::new();
+    }
     let mut map = HashMap::with_capacity(member_indices.len());
     let mut acc_x = 0.0f32;
     let mut acc_y = 0.0f32;
     map.insert(items[member_indices[0]].primary_path.clone(), (0.0, 0.0));
-    for (&idx, &(dx, dy)) in member_indices.iter().skip(1).zip(adj.iter()) {
-        acc_x = (acc_x + dx).clamp(-0.35, 0.35);
-        acc_y = (acc_y + dy).clamp(-0.35, 0.35);
+    for (&idx, shift) in member_indices.iter().skip(1).zip(adj.iter()) {
+        let Some((dx, dy)) = *shift else {
+            return HashMap::new();
+        };
+        acc_x += dx;
+        acc_y += dy;
         let clean_x = (acc_x * 1000.0).round() / 1000.0;
         let clean_y = (acc_y * 1000.0).round() / 1000.0;
         map.insert(items[idx].primary_path.clone(), (clean_x, clean_y));
@@ -469,4 +527,259 @@ pub fn compute_ev_offsets(items: &[SeriesItem], member_indices: &[usize]) -> Has
         map.insert(items[idx].primary_path.clone(), clean);
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::series::distance::SeriesItem;
+    use crate::series::features::FeatureSource;
+    use crate::series::fft64::{THUMB_DIM, THUMB_PIXELS};
+    use std::sync::Arc;
+
+    fn make_cap(t_ms: i64, exposure_s: f32, exposure_mode: Option<u16>) -> CaptureInfo {
+        CaptureInfo {
+            t_ms,
+            body_hash: 1,
+            exposure_s: Some(exposure_s),
+            f_number: Some(4.0),
+            iso: Some(100.0),
+            focal_mm: Some(50.0),
+            exposure_mode,
+            exposure_bias_ev: None,
+        }
+    }
+
+    fn make_textured_thumb(shift_x: i32, shift_y: i32) -> Box<[u8; THUMB_PIXELS]> {
+        let mut out = Box::new([0u8; THUMB_PIXELS]);
+        for y in 0..THUMB_DIM {
+            for x in 0..THUMB_DIM {
+                let sx = (x as i32 - shift_x).clamp(0, THUMB_DIM as i32 - 1) as f32;
+                let sy = (y as i32 - shift_y).clamp(0, THUMB_DIM as i32 - 1) as f32;
+                let dx = sx - 32.0;
+                let dy = sy - 32.0;
+                let blob = (-(dx * dx + dy * dy) / 60.0).exp() * 190.0;
+                let ridge = if ((sx as i32 + sy as i32) / 6) % 2 == 0 {
+                    30.0
+                } else {
+                    0.0
+                };
+                out[y * THUMB_DIM + x] = (blob + ridge + 10.0).clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    }
+
+    fn make_feat(thumb: Box<[u8; THUMB_PIXELS]>, mean_luma: f32) -> ImageFeatures {
+        let mut hist = [0.0f32; 64];
+        hist[0] = 1.0;
+        ImageFeatures {
+            source: FeatureSource::Preview,
+            thumb,
+            portrait: false,
+            hist,
+            mean_luma,
+            sharp: None,
+        }
+    }
+
+    fn make_item(name: &str, cap: CaptureInfo, feat: Option<ImageFeatures>) -> SeriesItem {
+        SeriesItem {
+            shot_id: name.to_string(),
+            primary_path: format!("/tmp/{name}.jpg"),
+            preview_path: format!("/tmp/{name}.jpg"),
+            stem: name.to_string(),
+            cap,
+            feat: feat.map(Arc::new),
+            size_bytes: 1000,
+            modified_ms: 1000,
+            companion_version: None,
+            confirmed_tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rs087_missing_features_suspend_visual_classification_and_shifts() {
+        let items = vec![
+            make_item(
+                "m0",
+                make_cap(1000, 0.01, Some(2)),
+                Some(make_feat(make_textured_thumb(0, 0), 120.0)),
+            ),
+            make_item("m1", make_cap(1500, 0.04, Some(2)), None),
+            make_item(
+                "m2",
+                make_cap(2000, 0.0025, Some(2)),
+                Some(make_feat(make_textured_thumb(0, 0), 60.0)),
+            ),
+        ];
+        let raw = RawSeries {
+            members: vec![0, 1, 2],
+            outliers: Vec::new(),
+        };
+        let cfg = SeriesConfig::default();
+
+        let (kind, _) = classify_series(&items, &raw, &cfg, None);
+        assert_eq!(
+            kind,
+            SeriesKind::Similar,
+            "missing features must suspend HDR/FocusStack/Panorama classification"
+        );
+        let shifts = compute_member_shifts(&items, &raw.members, &cfg, None);
+        assert!(
+            shifts.is_empty(),
+            "missing features must not fabricate (0.0, 0.0) member shifts"
+        );
+    }
+
+    #[test]
+    fn rs087_compute_member_shifts_does_not_clamp_long_panorama() {
+        let cfg = SeriesConfig {
+            max_shift: 0.25,
+            ..Default::default()
+        };
+        let items: Vec<SeriesItem> = (0..5)
+            .map(|i| {
+                make_item(
+                    &format!("p{i}"),
+                    make_cap(1000 + i * 1000, 0.01, None),
+                    Some(make_feat(make_textured_thumb((i as i32) * 8, 0), 120.0)),
+                )
+            })
+            .collect();
+        let members = vec![0, 1, 2, 3, 4];
+        let shifts = compute_member_shifts(&items, &members, &cfg, None);
+        let last_shift = shifts
+            .get("/tmp/p4.jpg")
+            .copied()
+            .expect("last panorama member shift");
+        assert!(
+            last_shift.0.abs() > 0.35,
+            "long panorama cumulative shift should not be clamped at 0.35, got {:?}",
+            last_shift
+        );
+    }
+
+    #[test]
+    fn rs089_hdr_luminance_plausibility_accepts_consistent_and_rejects_inconsistent() {
+        let cfg = SeriesConfig::default();
+
+        // Consistent: longer exposure (more light, lower EV100) has higher mean_luma
+        let consistent_items = vec![
+            make_item(
+                "dark",
+                make_cap(1000, 0.0025, None), // +2 EV darker
+                Some(make_feat(make_textured_thumb(0, 0), 50.0)),
+            ),
+            make_item(
+                "mid",
+                make_cap(1500, 0.01, None), // 0 EV
+                Some(make_feat(make_textured_thumb(0, 0), 110.0)),
+            ),
+            make_item(
+                "bright",
+                make_cap(2000, 0.04, None), // -2 EV brighter
+                Some(make_feat(make_textured_thumb(0, 0), 180.0)),
+            ),
+        ];
+        let raw = RawSeries {
+            members: vec![0, 1, 2],
+            outliers: Vec::new(),
+        };
+        let (kind_ok, _) = classify_series(&consistent_items, &raw, &cfg, None);
+        assert_eq!(kind_ok, SeriesKind::Hdr);
+
+        // Inconsistent (non-AEB): brighter exposure has much lower mean_luma than darker exposure
+        let inconsistent_items = vec![
+            make_item(
+                "dark",
+                make_cap(1000, 0.0025, None),
+                Some(make_feat(make_textured_thumb(0, 0), 180.0)),
+            ),
+            make_item(
+                "mid",
+                make_cap(1500, 0.01, None),
+                Some(make_feat(make_textured_thumb(0, 0), 110.0)),
+            ),
+            make_item(
+                "bright",
+                make_cap(2000, 0.04, None),
+                Some(make_feat(make_textured_thumb(0, 0), 50.0)),
+            ),
+        ];
+        let (kind_bad, _) = classify_series(&inconsistent_items, &raw, &cfg, None);
+        assert_eq!(kind_bad, SeriesKind::Similar);
+    }
+
+    #[test]
+    fn evaluate_series_scores_reports_multiple_independent_scores() {
+        // Use AEB flag with small adjacent EV deltas (< 0.12 for FocusStack's
+        // same_exposure_settings check) spanning 0.20 EV overall with hdr_min_ev = 0.15,
+        // and distinct sharp focus-slice owners for each frame.
+        let cfg = SeriesConfig {
+            hdr_min_ev: 0.15,
+            stack_min_owners: 3,
+            ..SeriesConfig::default()
+        };
+
+        let make_sharp_feat = |owner_tile: usize, mean_luma: f32| -> ImageFeatures {
+            let mut sharp = [1.0f32; 48];
+            sharp[owner_tile] = 100.0;
+            let mut hist = [0.0f32; 64];
+            hist[0] = 1.0;
+            ImageFeatures {
+                source: FeatureSource::Preview,
+                thumb: make_textured_thumb(0, 0),
+                portrait: false,
+                hist,
+                mean_luma,
+                sharp: Some(sharp),
+            }
+        };
+
+        let items = vec![
+            make_item(
+                "s0",
+                make_cap(1000, 0.0100, Some(2)),
+                Some(make_sharp_feat(5, 100.0)),
+            ),
+            make_item(
+                "s1",
+                make_cap(1500, 0.0107, Some(2)), // ~ -0.10 EV relative to s0
+                Some(make_sharp_feat(20, 105.0)),
+            ),
+            make_item(
+                "s2",
+                make_cap(2000, 0.0115, Some(2)), // ~ -0.20 EV relative to s0, -0.10 EV relative to s1
+                Some(make_sharp_feat(35, 110.0)),
+            ),
+        ];
+        let raw = RawSeries {
+            members: vec![0, 1, 2],
+            outliers: Vec::new(),
+        };
+
+        let scores = evaluate_series_scores(&items, &raw, &cfg, None);
+        assert!(
+            scores.hdr.is_some(),
+            "expected HDR score to be evaluated independently: {scores:?}"
+        );
+        assert!(
+            scores.focus_stack.is_some(),
+            "expected FocusStack score to be evaluated independently: {scores:?}"
+        );
+        assert!(scores.panorama.is_none());
+
+        let (primary, _) = classify_series(&items, &raw, &cfg, None);
+        assert_eq!(primary, SeriesKind::Hdr);
+
+        let labels = independent_labels(scores, primary);
+        assert_eq!(labels, vec![SeriesKind::Hdr, SeriesKind::FocusStack]);
+
+        // Fallback when no specialized score triggers
+        assert_eq!(
+            independent_labels(SeriesScores::default(), SeriesKind::Similar),
+            vec![SeriesKind::Similar]
+        );
+    }
 }

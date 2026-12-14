@@ -137,6 +137,21 @@ fn sample_members(members: &[usize], m: usize, from_end: bool) -> Vec<usize> {
     s
 }
 
+/// Physical/mode veto between two boundary items: orientation flip, >25% zoom jump, or
+/// AutoBracket mode transition.
+fn has_boundary_veto(a: &SeriesItem, b: &SeriesItem) -> bool {
+    if hard_settings_veto(a, b) {
+        return true;
+    }
+    if let (Some(lm), Some(rm)) = (a.cap.exposure_mode, b.cap.exposure_mode)
+        && (a.cap.is_auto_bracket() != b.cap.is_auto_bracket())
+        && lm != rm
+    {
+        return true;
+    }
+    false
+}
+
 /// Average linkage across evenly sampled pairs plus boundary terms (time & camera settings),
 /// guarded by physical veto gates (orientation flip, >25% zoom jump, AutoBracket mode transition,
 /// and visual mismatch ceiling) plus boundary-aware linkage for wide-EV HDR brackets.
@@ -156,26 +171,16 @@ fn linkage(
         return None;
     }
 
-    // Physical veto: never merge orientation flips or large zoom jumps into the same series
-    if hard_settings_veto(&items[last], &items[first]) {
+    // Physical & mode veto: never merge orientation flips, large zoom jumps, or AEB transitions
+    if has_boundary_veto(&items[last], &items[first]) {
         return None;
     }
 
-    // Separate explicit camera AutoBracket bursts from immediately adjacent non-bracketed shots
-    let left_mode = items[last].cap.exposure_mode;
-    let right_mode = items[first].cap.exposure_mode;
-    if let (Some(lm), Some(rm)) = (left_mode, right_mode)
-        && (items[last].cap.is_auto_bracket() != items[first].cap.is_auto_bracket())
-        && lm != rm
-    {
-        return None;
-    }
-
-    let boundary = cache.pair(items, last, first, cfg);
-    let boundary_shift = boundary.shift.0.abs().max(boundary.shift.1.abs());
+    let boundary = cache.pair_directed(items, last, first, cfg);
+    let boundary_shift = boundary.shift.map(|(dx, dy)| dx.abs().max(dy.abs()));
     let both_aeb = items[last].cap.is_auto_bracket() && items[first].cap.is_auto_bracket();
     let is_hdr_link = items[last].cap.same_lens_settings(&items[first].cap)
-        && boundary_shift <= 0.10
+        && boundary_shift.is_some_and(|s| s <= 0.10)
         && (both_aeb
             || items[last]
                 .cap
@@ -238,13 +243,17 @@ fn linkage(
 }
 
 /// Counts total spanned frames strictly between `left` and `right` in the active doubly-linked chain.
-/// Returns `None` if `right` is not reachable to the right of `left`.
+/// Returns `None` if `right` is not reachable to the right of `left`, exceeds `max_skip`, or
+/// bridges across any intermediate segment with a hard settings / AutoBracket veto against either endpoint.
 fn skipped_between(
     nodes: &[SegNode],
     left: usize,
     right: usize,
     max_skip: usize,
+    items: &[SeriesItem],
 ) -> Option<(usize, bool)> {
+    let left_last = *nodes[left].members.last()?;
+    let right_first = *nodes[right].members.first()?;
     let mut cur = nodes[left].next;
     let mut skipped = 0usize;
     let mut bridge = false;
@@ -254,6 +263,12 @@ fn skipped_between(
         }
         skipped += nodes[id].span_len();
         if skipped > max_skip {
+            return None;
+        }
+        if nodes[id].members.iter().any(|&m| {
+            has_boundary_veto(&items[left_last], &items[m])
+                || has_boundary_veto(&items[m], &items[right_first])
+        }) {
             return None;
         }
         bridge = true;
@@ -271,17 +286,29 @@ fn push_pairs_from_left(
     cache: &mut DistCache,
     heap: &mut BinaryHeap<HeapCand>,
 ) {
+    let Some(&left_last) = nodes[left].members.last() else {
+        return;
+    };
     let mut cur = nodes[left].next;
     let mut skipped = 0usize;
-    let mut bridge = false;
+    let mut skipped_items: Vec<usize> = Vec::new();
     while let Some(right) = cur {
-        if let Some(base_h) = linkage(
-            items,
-            &nodes[left].members,
-            &nodes[right].members,
-            cfg,
-            cache,
-        ) {
+        let bridge = !skipped_items.is_empty();
+        let right_first = nodes[right].members[0];
+        let bridge_vetoed = bridge
+            && skipped_items.iter().any(|&m| {
+                has_boundary_veto(&items[left_last], &items[m])
+                    || has_boundary_veto(&items[m], &items[right_first])
+            });
+        if !bridge_vetoed
+            && let Some(base_h) = linkage(
+                items,
+                &nodes[left].members,
+                &nodes[right].members,
+                cfg,
+                cache,
+            )
+        {
             let h = base_h + if bridge { cfg.bridge_penalty } else { 0.0 };
             if h <= 1.0 {
                 heap.push(HeapCand {
@@ -297,7 +324,14 @@ fn push_pairs_from_left(
         if skipped > max_skip {
             break;
         }
-        bridge = true;
+        if nodes[right]
+            .members
+            .iter()
+            .any(|&m| has_boundary_veto(&items[left_last], &items[m]))
+        {
+            break;
+        }
+        skipped_items.extend_from_slice(&nodes[right].members);
         cur = nodes[right].next;
     }
 }
@@ -339,6 +373,7 @@ pub fn cluster_log(
     }
 
     let mut log = Vec::with_capacity(n.saturating_sub(1));
+    let mut prev_height = 0.0f32;
 
     while let Some(cand) = heap.pop() {
         if cand.height > 1.0 {
@@ -351,18 +386,21 @@ pub fn cluster_log(
         {
             continue;
         }
-        // Re-verify reachability & patience budget after intermediate merges
-        let Some((_skipped, _bridge)) = skipped_between(&nodes, cand.left, cand.right, max_skip)
+        // Re-verify reachability, patience budget, and intermediate bridge vetoes after merges
+        let Some((_skipped, _bridge)) =
+            skipped_between(&nodes, cand.left, cand.right, max_skip, items)
         else {
             continue;
         };
 
         let left_last = *nodes[cand.left].members.last().unwrap();
         let right_first = nodes[cand.right].members[0];
+        let mono_height = cand.height.max(prev_height);
+        prev_height = mono_height;
         log.push(MergeStep {
             left_last,
             right_first,
-            height: cand.height,
+            height: mono_height,
         });
 
         // Mark intermediate bridged segments & right segment as absorbed into `cand.left`
@@ -489,4 +527,115 @@ pub fn next_boundary_for(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::series::capture::CaptureInfo;
+    use crate::series::config::ShootingProfile;
+    use crate::series::features::{FeatureSource, ImageFeatures};
+    use crate::series::fft64::THUMB_PIXELS;
+    use std::sync::Arc;
+
+    fn make_cluster_item(
+        name: &str,
+        t_ms: i64,
+        portrait: bool,
+        thumb: Box<[u8; THUMB_PIXELS]>,
+    ) -> SeriesItem {
+        let mut hist = [0f32; 64];
+        hist[21] = 0.75;
+        let mut luma_sum = 0f64;
+        let luma_w = 0.25 / (THUMB_PIXELS as f32);
+        for &v in thumb.iter() {
+            hist[48 + (v >> 4) as usize] += luma_w;
+            luma_sum += f64::from(v);
+        }
+        SeriesItem {
+            shot_id: name.to_string(),
+            primary_path: format!("/shoot/{name}.ARW"),
+            preview_path: format!("/shoot/{name}.JPG"),
+            stem: name.to_string(),
+            cap: CaptureInfo {
+                t_ms,
+                body_hash: 1,
+                exposure_s: Some(0.01),
+                f_number: Some(4.0),
+                iso: Some(100.0),
+                focal_mm: Some(35.0),
+                exposure_mode: Some(0),
+                exposure_bias_ev: Some(0.0),
+            },
+            feat: Some(Arc::new(ImageFeatures {
+                source: FeatureSource::Preview,
+                thumb,
+                portrait,
+                hist,
+                mean_luma: (luma_sum / THUMB_PIXELS as f64) as f32,
+                sharp: None,
+            })),
+            size_bytes: 1000,
+            modified_ms: t_ms,
+            companion_version: None,
+            confirmed_tags: Vec::new(),
+        }
+    }
+
+    fn pattern_thumb(seed: u8, shift: usize) -> Box<[u8; THUMB_PIXELS]> {
+        let mut t = Box::new([0u8; THUMB_PIXELS]);
+        for y in 0usize..64 {
+            for x in 0usize..64 {
+                let xs = (x + shift) % 64;
+                let v =
+                    ((xs.wrapping_mul(17) ^ y.wrapping_mul(31) ^ usize::from(seed)) & 0xff) as u8;
+                t[y * 64 + x] = v;
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn cluster_log_produces_monotonically_non_decreasing_heights() {
+        // [A, B, A'] where (A, B) and (B, A') have moderate distance, while (A, A') are identical.
+        // Average linkage between {A, B} and {A'} is lower than d(A, B), which would invert
+        // heights without monotonic clamping.
+        let thumb_a = pattern_thumb(7, 0);
+        let thumb_b = pattern_thumb(7, 3);
+        let items = vec![
+            make_cluster_item("01", 0, false, thumb_a.clone()),
+            make_cluster_item("02", 50, false, thumb_b),
+            make_cluster_item("03", 100, false, thumb_a),
+        ];
+        let cfg = SeriesConfig::preset(ShootingProfile::General);
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, 0..items.len(), &cfg, &mut cache);
+        assert_eq!(log.len(), 2);
+        assert!(
+            log.windows(2).all(|w| w[0].height <= w[1].height),
+            "merge log heights must be monotonically non-decreasing: {log:?}"
+        );
+    }
+
+    #[test]
+    fn bridge_candidate_rejects_jumping_over_hard_settings_veto() {
+        // 3 frames: [A (landscape), B (portrait), C (landscape)] with patience >= 2.
+        // A and C are visually identical, but bridging over B must be rejected.
+        let thumb = pattern_thumb(13, 0);
+        let items = vec![
+            make_cluster_item("01", 0, false, thumb.clone()),
+            make_cluster_item("02", 100, true, thumb.clone()),
+            make_cluster_item("03", 200, false, thumb),
+        ];
+        let mut cfg = SeriesConfig::preset(ShootingProfile::General);
+        cfg.patience = 3;
+        let mut cache = DistCache::default();
+        let log = cluster_log(&items, 0..items.len(), &cfg, &mut cache);
+        assert!(
+            log.is_empty(),
+            "A and C must not bridge over orientation-flipped B: {log:?}"
+        );
+        let cut_series = cut(0..items.len(), &log, cfg.cut);
+        assert_eq!(cut_series.len(), 3);
+    }
 }

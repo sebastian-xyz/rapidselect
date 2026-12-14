@@ -7,9 +7,12 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::preview::cache::fast_downscale;
-use crate::preview::exif::{apply_orientation, read_exif_from_bytes};
-use crate::preview::jpeg_meta::extract_jpeg_mpf_preview;
+use crate::preview::cache::{
+    MAX_STANDARD_IMAGE_BYTES, decode_image_bounded, fast_downscale, read_bounded_file,
+};
+use crate::preview::exif::{
+    apply_orientation, read_exif_from_bytes, resolve_effective_orientation,
+};
 use crate::preview::raw_extract::extract_embedded_jpeg_with_orientation;
 use crate::preview::{PreviewCache, ProtocolKind};
 use crate::scanner::{MediaKind, classify_extension};
@@ -20,7 +23,62 @@ const ANALYSIS_MAX_DIM: u32 = 720;
 const MIN_SHARP_SOURCE_DIM: u32 = 480;
 const FEATURE_CACHE_MAX_ITEMS: usize = 12_000;
 const FEATURE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-const ESTIMATED_FEATURE_BYTES: usize = 4_800;
+pub const SERIES_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+pub const ESTIMATED_FEATURE_BASE_BYTES: usize = 5_600; // ImageFeatures + 64x64 thumb + hist + sharp + Arc/LRU overhead
+
+#[derive(Debug, Clone)]
+pub struct SeriesCacheBudget {
+    used: Arc<std::sync::atomic::AtomicUsize>,
+    limit: usize,
+}
+
+impl Default for SeriesCacheBudget {
+    fn default() -> Self {
+        Self::new(SERIES_CACHE_MAX_BYTES)
+    }
+}
+
+impl SeriesCacheBudget {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            used: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            limit,
+        }
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn limit_bytes(&self) -> usize {
+        self.limit
+    }
+
+    pub fn add(&self, bytes: usize) {
+        self.used
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn sub(&self, bytes: usize) {
+        let mut cur = self.used.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.used.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn is_over_budget(&self) -> bool {
+        self.used_bytes() > self.limit
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeatureSource {
@@ -50,7 +108,7 @@ pub fn extract_features_from_image(img: DynamicImage) -> ImageFeatures {
     };
 
     // Scale down to ~720 px max so Laplacian sharpness is scale-consistent across cameras.
-    // Uses 4-tap area downscaling on high-MP originals (~50x faster than full Triangle filter).
+    // Uses exact box/area downscaling on high-MP originals to avoid aliasing artifacts.
     let working = if orig_longest > ANALYSIS_MAX_DIM {
         fast_downscale(img, ANALYSIS_MAX_DIM)
     } else {
@@ -221,28 +279,19 @@ pub fn features_from_encoded_bytes(
     override_orientation: Option<u16>,
 ) -> Option<ImageFeatures> {
     let emb_orient = read_exif_from_bytes(bytes).orientation;
-    let orientation = match override_orientation {
-        Some(o) if o != 1 => o,
-        _ => emb_orient,
-    };
-    let decoded = image::load_from_memory(bytes).ok()?;
+    let orientation = resolve_effective_orientation(override_orientation.unwrap_or(1), emb_orient);
+    let decoded = decode_image_bounded(bytes, None).ok()?;
     let oriented = apply_orientation(decoded, orientation);
     Some(extract_features_from_image(oriented))
 }
 
 /// Computes `ImageFeatures` for a local file without polluting the full-res Loupe preview cache.
-/// Reuses already-cached preview/thumb bytes in RAM whenever available.
+/// Reuses already-cached preview bytes in RAM whenever available while guaranteeing identical
+/// source selection and orientation priority regardless of cache warmth (RS-055, RS-056).
 pub fn compute_local_features(
     preview_cache: &PreviewCache,
     path_str: &str,
 ) -> Option<ImageFeatures> {
-    // 1. Reuse already-cached full preview in RAM (zero disk I/O!)
-    if let Some(cached) = preview_cache.try_get_cached(ProtocolKind::Preview, path_str)
-        && let Some(feat) = features_from_encoded_bytes(&cached.bytes, None)
-    {
-        return Some(feat);
-    }
-
     let path = Path::new(path_str);
     let ext = path
         .extension()
@@ -252,37 +301,56 @@ pub fn compute_local_features(
 
     match classify_extension(&ext)? {
         MediaKind::Raw => {
+            // Reuse already-cached full preview in RAM ONLY when it stores unmodified original
+            // embedded bytes (`is_original_bytes == true`), preventing lossy Q=88 re-encode drift
+            // on rotated RAWs where `build_preview` had to bake orientation (RS-055, RS-056).
+            if let Some(cached) = preview_cache.try_get_cached_local(ProtocolKind::Preview, path)
+                && cached.is_original_bytes
+                && let Some(feat) = features_from_encoded_bytes(&cached.bytes, None)
+            {
+                return Some(feat);
+            }
             if let Some(extracted) = extract_embedded_jpeg_with_orientation(path) {
                 return features_from_encoded_bytes(&extracted.bytes, Some(extracted.orientation));
             }
-            // Fallback to cached strip/thumb if available
+            // Fallback to cached thumb/strip if available
             if let Some(cached) = preview_cache
-                .try_get_cached(ProtocolKind::Thumb, path_str)
-                .or_else(|| preview_cache.try_get_cached(ProtocolKind::Strip, path_str))
+                .try_get_cached_local(ProtocolKind::Thumb, path)
+                .or_else(|| preview_cache.try_get_cached_local(ProtocolKind::Strip, path))
             {
                 return features_from_encoded_bytes(&cached.bytes, None);
             }
             None
         }
         MediaKind::Standard => {
-            // Fast path for camera JPEGs: MPF embedded preview (~100-400 KB, ~1080p) avoids 40 MP decode!
-            if matches!(ext.as_str(), "jpg" | "jpeg")
-                && let Some(mpf) = extract_jpeg_mpf_preview(path)
-                && let Some(feat) = features_from_encoded_bytes(&mpf.bytes, Some(mpf.orientation))
+            // Reuse already-cached full preview in RAM only when it stores unmodified original
+            // file bytes (`is_original_bytes == true`), matching cold disk reads bit-for-bit.
+            if let Some(cached) = preview_cache.try_get_cached_local(ProtocolKind::Preview, path)
+                && cached.is_original_bytes
+                && let Some(feat) = features_from_encoded_bytes(&cached.bytes, None)
             {
                 return Some(feat);
             }
-            let bytes = std::fs::read(path).ok()?;
+            let bytes = read_bounded_file(path, MAX_STANDARD_IMAGE_BYTES).ok()?;
             features_from_encoded_bytes(&bytes, None)
         }
     }
 }
 
-pub type FeatureKey = (String, u64, i64);
+/// Cache key `(preview_path, size_bytes, modified_ms, companion_version)` where `companion_version`
+/// records the paired RAW/JPG partner's `(size_bytes, modified_ms)` when present (RS-061).
+pub type FeatureKey = (String, u64, i64, Option<(u64, i64)>);
+
+pub fn estimated_feature_entry_bytes(key: &FeatureKey) -> usize {
+    ESTIMATED_FEATURE_BASE_BYTES + key.0.len() + 64
+}
 
 pub struct FeatureCache {
-    map: LruCache<FeatureKey, Arc<ImageFeatures>>,
+    map: LruCache<FeatureKey, (Arc<ImageFeatures>, usize)>,
     max_items: usize,
+    max_bytes: usize,
+    current_bytes: usize,
+    budget: SeriesCacheBudget,
 }
 
 impl Default for FeatureCache {
@@ -291,23 +359,382 @@ impl Default for FeatureCache {
     }
 }
 
+impl Drop for FeatureCache {
+    fn drop(&mut self) {
+        self.budget.sub(self.current_bytes);
+        self.current_bytes = 0;
+    }
+}
+
 impl FeatureCache {
     pub fn new() -> Self {
-        let cap = (FEATURE_CACHE_MAX_BYTES / ESTIMATED_FEATURE_BYTES).min(FEATURE_CACHE_MAX_ITEMS);
+        Self::with_budget(SeriesCacheBudget::default())
+    }
+
+    pub fn with_budget(budget: SeriesCacheBudget) -> Self {
+        let max_bytes = budget.limit_bytes().min(FEATURE_CACHE_MAX_BYTES);
+        let cap = (max_bytes / ESTIMATED_FEATURE_BASE_BYTES).clamp(1, FEATURE_CACHE_MAX_ITEMS);
         Self {
-            map: LruCache::new(NonZeroUsize::new(cap.max(64)).unwrap()),
-            max_items: cap.max(64),
+            map: LruCache::new(NonZeroUsize::new(cap).unwrap()),
+            max_items: cap,
+            max_bytes,
+            current_bytes: 0,
+            budget,
         }
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.current_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 
     pub fn get(&mut self, key: &FeatureKey) -> Option<Arc<ImageFeatures>> {
-        self.map.get(key).cloned()
+        self.map.get(key).map(|(feat, _)| Arc::clone(feat))
+    }
+
+    fn evict_one_lru(&mut self) -> bool {
+        if let Some((_, (_, evicted_bytes))) = self.map.pop_lru() {
+            self.current_bytes = self.current_bytes.saturating_sub(evicted_bytes);
+            self.budget.sub(evicted_bytes);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn put(&mut self, key: FeatureKey, feat: Arc<ImageFeatures>) {
-        if self.map.len() >= self.max_items {
-            let _ = self.map.pop_lru();
+        let entry_bytes = estimated_feature_entry_bytes(&key);
+        if let Some((_, old_bytes)) = self.map.pop(&key) {
+            self.current_bytes = self.current_bytes.saturating_sub(old_bytes);
+            self.budget.sub(old_bytes);
         }
-        self.map.put(key, feat);
+        while self.map.len() >= self.max_items
+            || (self.current_bytes.saturating_add(entry_bytes) > self.max_bytes
+                && !self.map.is_empty())
+        {
+            if !self.evict_one_lru() {
+                break;
+            }
+        }
+        if let Some((_, replaced_bytes)) = self.map.put(key, (feat, entry_bytes)) {
+            self.current_bytes = self.current_bytes.saturating_sub(replaced_bytes);
+            self.budget.sub(replaced_bytes);
+        }
+        self.current_bytes = self.current_bytes.saturating_add(entry_bytes);
+        self.budget.add(entry_bytes);
+
+        while (self.current_bytes > self.max_bytes || self.budget.is_over_budget())
+            && !self.map.is_empty()
+        {
+            if !self.evict_one_lru() {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ImageEncoder, Rgb};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn encode_rgb_jpeg(img: &RgbImage, quality: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        JpegEncoder::new_with_quality(&mut out, quality)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        out
+    }
+
+    fn insert_jpeg_comment(jpeg: &[u8], comment_len: usize) -> Vec<u8> {
+        assert!(jpeg.len() > 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
+        let seg_len = (2 + comment_len) as u16;
+        let mut out = Vec::with_capacity(jpeg.len() + 2 + seg_len as usize);
+        out.extend_from_slice(&jpeg[0..2]);
+        out.extend_from_slice(&[0xFF, 0xFE]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend(std::iter::repeat_n(0u8, comment_len));
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    fn inject_exif_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+        assert!(jpeg.len() > 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8);
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&orientation.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        let mut out = Vec::with_capacity(jpeg.len() + 2 + seg_len as usize);
+        out.extend_from_slice(&jpeg[0..2]);
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(&tiff);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn compute_local_features_is_identical_for_cold_and_warm_preview_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "rapidselect_features_mpf_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let jpg_path = dir.join("DSC0002.JPG");
+
+        // Primary image (640x480): bright checkerboard + gradient (triggers FeatureSource::Preview & sharpness)
+        let primary_img = RgbImage::from_fn(640, 480, |x, y| {
+            let v = if ((x / 16) + (y / 16)) % 2 == 0 {
+                230
+            } else {
+                170
+            };
+            Rgb([v, v.saturating_sub(10), 150])
+        });
+        let primary_jpeg = encode_rgb_jpeg(&primary_img, 90);
+
+        // Distinct dark secondary MPF image padded > 20 KB so `extract_jpeg_mpf_preview` selects it
+        let secondary_img = RgbImage::from_pixel(320, 240, Rgb([10, 15, 30]));
+        let secondary_jpeg = insert_jpeg_comment(&encode_rgb_jpeg(&secondary_img, 85), 22_000);
+
+        // Assemble JPEG with APP2 `MPF\0` pointing to the secondary image after primary EOI
+        let mpf_tiff_len = 70usize;
+        let app2_seg_len = (2 + 4 + mpf_tiff_len) as u16;
+        let tiff_base = 10usize;
+        let primary_body = &primary_jpeg[2..];
+        let secondary_abs_off = tiff_base + mpf_tiff_len + primary_body.len();
+        let secondary_rel_off = (secondary_abs_off - tiff_base) as u32;
+
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&0xB001u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&2u32.to_le_bytes());
+        tiff.extend_from_slice(&0xB002u16.to_le_bytes());
+        tiff.extend_from_slice(&7u16.to_le_bytes());
+        tiff.extend_from_slice(&32u32.to_le_bytes());
+        tiff.extend_from_slice(&38u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&[0u8; 16]);
+        tiff.extend_from_slice(&0x0001_0002u32.to_le_bytes());
+        tiff.extend_from_slice(&(secondary_jpeg.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&secondary_rel_off.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), mpf_tiff_len);
+
+        let mut mpf_jpg = vec![0xFF, 0xD8, 0xFF, 0xE2];
+        mpf_jpg.extend_from_slice(&app2_seg_len.to_be_bytes());
+        mpf_jpg.extend_from_slice(b"MPF\0");
+        mpf_jpg.extend_from_slice(&tiff);
+        mpf_jpg.extend_from_slice(primary_body);
+        assert_eq!(mpf_jpg.len(), secondary_abs_off);
+        mpf_jpg.extend_from_slice(&secondary_jpeg);
+        fs::write(&jpg_path, &mpf_jpg).unwrap();
+
+        assert!(
+            crate::preview::jpeg_meta::extract_jpeg_mpf_preview(&jpg_path).is_some(),
+            "test fixture must contain a valid extractable MPF secondary image"
+        );
+
+        let path_str = jpg_path.to_string_lossy().into_owned();
+        let cache = PreviewCache::new();
+
+        let cold = compute_local_features(&cache, &path_str).expect("cold features");
+        assert_eq!(cold.source, FeatureSource::Preview);
+        assert!(cold.sharp.is_some());
+        assert!(
+            cold.mean_luma > 140.0,
+            "cold features must decode primary bright image, not dark MPF secondary (got {})",
+            cold.mean_luma
+        );
+
+        let _ = cache.get_preview(&path_str).expect("warm preview");
+        assert!(
+            cache
+                .try_get_cached_local(ProtocolKind::Preview, &jpg_path)
+                .is_some()
+        );
+
+        let warm = compute_local_features(&cache, &path_str).expect("warm features");
+        assert_eq!(cold.source, warm.source);
+        assert_eq!(cold.portrait, warm.portrait);
+        assert_eq!(cold.thumb, warm.thumb);
+        assert_eq!(cold.hist, warm.hist);
+        assert_eq!(cold.mean_luma, warm.mean_luma);
+        assert_eq!(cold.sharp, warm.sharp);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_local_features_matches_raw_orientation_priority_between_cold_and_warm_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "rapidselect_features_raw_orient_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let raw_path = dir.join("DSC0001.ARW");
+
+        // 520x480 (>= 480 px so `sharp: Some(...)` is computed!) textured color landscape image
+        // with a bright high-contrast top-left quadrant so both rotation direction AND lossy
+        // re-encoding drift are rigorously tested (RS-055, RS-056).
+        let img = RgbImage::from_fn(520, 480, |x, y| {
+            if x < 160 && y < 140 {
+                Rgb([
+                    235,
+                    (200 + ((x * 7 + y * 5) % 55)) as u8,
+                    (180 + ((x ^ y) % 60)) as u8,
+                ])
+            } else {
+                Rgb([
+                    ((x * 13 + y * 3) % 70) as u8,
+                    ((x * 5 + y * 11) % 60) as u8,
+                    (((x * 9) ^ (y * 7)) % 80) as u8,
+                ])
+            }
+        });
+        // Pad comment > 2 KB so TIFF extractor accepts it, and tag embedded EXIF orientation = 8.
+        let embedded =
+            inject_exif_orientation(&insert_jpeg_comment(&encode_rgb_jpeg(&img, 95), 4096), 8);
+        assert_eq!(read_exif_from_bytes(&embedded).orientation, 8);
+
+        // Wrap embedded JPEG in a synthetic TIFF RAW with primary IFD0 orientation = 6.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+
+        let jpeg_off = 50u32;
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0201u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&jpeg_off.to_le_bytes());
+        tiff.extend_from_slice(&0x0202u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&(embedded.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&embedded);
+        fs::write(&raw_path, &tiff).unwrap();
+
+        let extracted =
+            extract_embedded_jpeg_with_orientation(&raw_path).expect("TIFF RAW preview extracted");
+        assert_eq!(extracted.orientation, 6);
+
+        let path_str = raw_path.to_string_lossy().into_owned();
+        let cache = PreviewCache::new();
+
+        let cold = compute_local_features(&cache, &path_str).expect("cold raw features");
+        let cached_preview = cache.get_preview(&path_str).expect("warm raw preview");
+        assert!(
+            !cached_preview.is_original_bytes,
+            "rotated RAW preview must be marked re-encoded so features avoid lossy drift"
+        );
+        assert!(
+            cache
+                .try_get_cached_local(ProtocolKind::Preview, &raw_path)
+                .is_some()
+        );
+        let warm = compute_local_features(&cache, &path_str).expect("warm raw features");
+
+        assert!(cold.portrait, "orientation 6 rotates 520x480 into portrait");
+        assert!(
+            cold.sharp.is_some(),
+            "520x480 preview must compute sharpness"
+        );
+        assert_eq!(cold.source, warm.source);
+        assert_eq!(cold.portrait, warm.portrait);
+        assert_eq!(cold.thumb, warm.thumb);
+        assert_eq!(cold.hist, warm.hist);
+        assert_eq!(cold.mean_luma, warm.mean_luma);
+        assert_eq!(cold.sharp, warm.sharp);
+        // Orientation 6 (90 deg CW) places original top-left bright block in top-right (ox=56, oy=8),
+        // whereas orientation 8 (270 deg CW) would place it in bottom-left (ox=8, oy=56).
+        assert!(cold.thumb[8 * THUMB_DIM + 56] > 180);
+        assert!(cold.thumb[56 * THUMB_DIM + 8] < 80);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feature_cache_evicts_lru_under_shared_byte_budget() {
+        let budget = SeriesCacheBudget::new(20_000);
+        let dummy = Arc::new(ImageFeatures {
+            source: FeatureSource::Thumbnail,
+            thumb: Box::new([0u8; THUMB_PIXELS]),
+            portrait: false,
+            hist: [0.0; 64],
+            mean_luma: 0.0,
+            sharp: None,
+        });
+
+        {
+            let mut cache = FeatureCache::with_budget(budget.clone());
+            for i in 0..10usize {
+                let key = (format!("/shoot/img_{i:02}.JPG"), 1000, i as i64, None);
+                cache.put(key, Arc::clone(&dummy));
+                assert!(
+                    cache.bytes_used() <= budget.limit_bytes(),
+                    "cache bytes {} exceeded budget {}",
+                    cache.bytes_used(),
+                    budget.limit_bytes()
+                );
+                assert_eq!(cache.bytes_used(), budget.used_bytes());
+            }
+
+            assert!(cache.len() < 10 && !cache.is_empty());
+            let oldest = ("/shoot/img_00.JPG".to_string(), 1000, 0, None);
+            let newest = ("/shoot/img_09.JPG".to_string(), 1000, 9, None);
+            assert!(cache.get(&oldest).is_none(), "oldest LRU must be evicted");
+            assert!(
+                cache.get(&newest).is_some(),
+                "newest entry must be retained"
+            );
+        }
+
+        assert_eq!(
+            budget.used_bytes(),
+            0,
+            "dropping FeatureCache must release tracked bytes"
+        );
     }
 }

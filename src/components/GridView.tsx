@@ -5,6 +5,7 @@ import { useGalleryStore, useVisibleShots } from "../store/useGalleryStore";
 import { resolveSeriesForShot, useSeriesStore } from "../store/useSeriesStore";
 import { useProgressiveImage } from "../hooks/useProgressiveImage";
 import { useT } from "../i18n";
+import { isFormControlTarget, isInteractiveKeyboardTarget } from "../utils/keyboard";
 import { getSeriesStyle } from "../utils/seriesStyle";
 import { colorDotClass, isImmichPath, mediaUrl } from "../types/gallery";
 
@@ -87,6 +88,10 @@ export function GridView() {
   const confirmSeries = useSeriesStore((s) => s.confirmSeries);
 
   const visible = useVisibleShots();
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const rangeAnchorRef = useRef<string | null>(null);
+  const focusActiveCardRef = useRef(false);
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(1100);
@@ -125,47 +130,167 @@ export function GridView() {
     rowVirtualizer.measure();
   }, [rowHeight, rowVirtualizer]);
 
-  // Grid-specific ArrowUp/ArrowDown row navigation
+  // Grid keyboard navigation & multiselect with modal guards (RS-064, RS-067)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      if (isFormControlTarget(target)) return;
 
       const state = useGalleryStore.getState();
       if (
         state.layout !== "grid" ||
+        state.loading ||
+        state.deleting ||
         state.showSettings ||
         state.showHelp ||
         state.showBatch ||
         state.showImmichBrowser ||
-        state.pendingDeleteShots.length > 0
+        state.pendingDeleteShots.length > 0 ||
+        useSeriesStore.getState().pendingSetReject !== null ||
+        state.settings.shootingProfileAsked === false ||
+        (typeof document !== "undefined" && document.querySelector("[data-modal-root]") !== null)
       ) {
         return;
       }
 
-      e.preventDefault();
-      state.stepActive(e.key === "ArrowDown" ? cols : -cols);
+      const cardEl = target?.closest?.("[data-grid-card]") as HTMLElement | null;
+      const insideGridCard = Boolean(cardEl);
+      if (!insideGridCard && isInteractiveKeyboardTarget(target)) {
+        return;
+      }
+
+      const currentVisible = visibleRef.current;
+      if (currentVisible.length === 0) return;
+
+      // Ctrl/Cmd+A selects all visible shots
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        e.stopPropagation();
+        const ids = currentVisible.map((s) => s.id);
+        const nextActive = state.activeId && ids.includes(state.activeId) ? state.activeId : ids[0];
+        rangeAnchorRef.current = nextActive;
+        useGalleryStore.setState({ selectedIds: ids, activeId: nextActive, zoomed: false });
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      // Card-focused Space toggles selection (Shift+Space extends range)
+      if (e.key === " " && insideGridCard) {
+        const shotId = cardEl?.getAttribute("data-shot-id");
+        if (!shotId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.shiftKey) {
+          const anchorId = rangeAnchorRef.current ?? state.activeId ?? shotId;
+          rangeAnchorRef.current = anchorId;
+          const a = currentVisible.findIndex((s) => s.id === anchorId);
+          const b = currentVisible.findIndex((s) => s.id === shotId);
+          if (a >= 0 && b >= 0) {
+            const [start, end] = a < b ? [a, b] : [b, a];
+            useGalleryStore.setState({
+              activeId: shotId,
+              selectedIds: currentVisible.slice(start, end + 1).map((s) => s.id),
+              zoomed: false,
+            });
+          } else {
+            state.setActiveId(shotId, "range");
+          }
+        } else {
+          rangeAnchorRef.current = shotId;
+          state.setActiveId(shotId, "toggle");
+        }
+        return;
+      }
+
+      // Card-focused Enter opens the shot in Loupe view
+      if (e.key === "Enter" && !e.shiftKey && insideGridCard) {
+        const shotId = cardEl?.getAttribute("data-shot-id");
+        if (!shotId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        rangeAnchorRef.current = null;
+        state.setActiveId(shotId, "single");
+        state.setLayout("loupe");
+        return;
+      }
+
+      const delta =
+        e.key === "ArrowUp"
+          ? -cols
+          : e.key === "ArrowDown"
+            ? cols
+            : e.key === "ArrowLeft"
+              ? -1
+              : e.key === "ArrowRight"
+                ? 1
+                : 0;
+      if (delta === 0) return;
+
+      // Shift+Arrow* extends range selection across visible shots
+      if (e.shiftKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        const curIdx = currentVisible.findIndex((s) => s.id === state.activeId);
+        const anchorId = rangeAnchorRef.current ?? state.activeId ?? currentVisible[0].id;
+        rangeAnchorRef.current = anchorId;
+        const anchorIdx = currentVisible.findIndex((s) => s.id === anchorId);
+        const nextIdx =
+          curIdx < 0
+            ? 0
+            : Math.max(0, Math.min(currentVisible.length - 1, curIdx + delta));
+        const nextId = currentVisible[nextIdx].id;
+        const safeAnchor = anchorIdx >= 0 ? anchorIdx : nextIdx;
+        const [start, end] = safeAnchor < nextIdx ? [safeAnchor, nextIdx] : [nextIdx, safeAnchor];
+        if (insideGridCard) focusActiveCardRef.current = true;
+        useGalleryStore.setState({
+          activeId: nextId,
+          selectedIds: currentVisible.slice(start, end + 1).map((s) => s.id),
+          zoomed: false,
+        });
+        return;
+      }
+
+      // Unmodified ArrowUp/ArrowDown always navigate rows in Grid; ArrowLeft/Right track card focus
+      if (e.key === "ArrowUp" || e.key === "ArrowDown" || insideGridCard) {
+        e.preventDefault();
+        e.stopPropagation();
+        rangeAnchorRef.current = null;
+        if (insideGridCard) focusActiveCardRef.current = true;
+        state.stepActive(delta);
+      }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [cols]);
 
-  // Keep active item scrolled into view
+  // Keep active item scrolled into view and restore DOM focus during card keyboard navigation
   useEffect(() => {
     const idx = visible.findIndex((s) => s.id === activeId);
     if (idx >= 0) {
       rowVirtualizer.scrollToIndex(Math.floor(idx / cols), { align: "auto" });
     }
+    if (!focusActiveCardRef.current || !activeId) return;
+    focusActiveCardRef.current = false;
+    const rafId = window.requestAnimationFrame(() => {
+      const container = containerRef.current;
+      if (!container) return;
+      const cards = container.querySelectorAll<HTMLElement>("[data-grid-card]");
+      for (const card of cards) {
+        if (card.getAttribute("data-shot-id") === activeId) {
+          card.focus({ preventScroll: true });
+          break;
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [activeId, cols, visible, rowVirtualizer]);
+
+  const visibleIdSet = useMemo(() => new Set(visible.map((s) => s.id)), [visible]);
+  const visibleSelectedCount = useMemo(
+    () => selectedIds.filter((id) => visibleIdSet.has(id)).length,
+    [selectedIds, visibleIdSet],
+  );
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-[#121214]">
@@ -173,13 +298,14 @@ export function GridView() {
       <div className="h-9 shrink-0 px-4 border-b border-[var(--ui-border)] bg-[var(--ui-bar-sub)] flex items-center justify-between text-xs text-[var(--ui-text-muted)]">
         <div className="flex items-center gap-3">
           <span>
-            {selectedIds.length > 1
-              ? `${selectedIds.length} ${t("gridSelectedCount")}`
+            {visibleSelectedCount > 1
+              ? `${visibleSelectedCount} ${t("gridSelectedCount")}`
               : `${visible.length} ${t("gridImagesCount")}`}
           </span>
-          {selectedIds.length > 1 && (
+          {visibleSelectedCount > 1 && (
             <div className="flex items-center gap-1.5">
               <button
+                type="button"
                 onClick={() => void toggleFlagForActive("pick")}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600/25 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/40 cursor-pointer"
               >
@@ -187,6 +313,7 @@ export function GridView() {
                 {t("gridPickAll")}
               </button>
               <button
+                type="button"
                 onClick={() => void toggleFlagForActive("reject")}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600/25 border border-rose-500/40 text-rose-300 hover:bg-rose-600/40 cursor-pointer"
               >
@@ -194,6 +321,7 @@ export function GridView() {
                 {t("gridRejectAll")}
               </button>
               <button
+                type="button"
                 onClick={() => void requestDeleteForActive()}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-rose-300 hover:bg-rose-600/30 cursor-pointer"
               >
@@ -201,12 +329,16 @@ export function GridView() {
                 {t("gridTrashSelected")}
               </button>
               <button
+                type="button"
                 onClick={async () => {
                   const paths = visible
                     .filter((s) => selectedIdSet.has(s.id))
                     .map((s) => s.primaryPath);
                   const tag = await confirmSeries("hdr", paths);
-                  if (tag) showToast(t("seriesConfirmedToast"));
+                  const err = useSeriesStore.getState().lastError;
+                  if (tag && err) showToast(`${t("seriesPartialWriteWarning")}: ${err}`);
+                  else if (tag) showToast(t("seriesConfirmedToast"));
+                  else if (err) showToast(err);
                 }}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 hover:bg-amber-500/30 cursor-pointer"
               >
@@ -214,12 +346,16 @@ export function GridView() {
                 {t("seriesMarkAsHdr")}
               </button>
               <button
+                type="button"
                 onClick={async () => {
                   const paths = visible
                     .filter((s) => selectedIdSet.has(s.id))
                     .map((s) => s.primaryPath);
                   const tag = await confirmSeries("focusStack", paths);
-                  if (tag) showToast(t("seriesConfirmedToast"));
+                  const err = useSeriesStore.getState().lastError;
+                  if (tag && err) showToast(`${t("seriesPartialWriteWarning")}: ${err}`);
+                  else if (tag) showToast(t("seriesConfirmedToast"));
+                  else if (err) showToast(err);
                 }}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-violet-500/20 border border-violet-500/40 text-violet-300 hover:bg-violet-500/30 cursor-pointer"
               >
@@ -227,12 +363,16 @@ export function GridView() {
                 {t("seriesMarkAsStack")}
               </button>
               <button
+                type="button"
                 onClick={async () => {
                   const paths = visible
                     .filter((s) => selectedIdSet.has(s.id))
                     .map((s) => s.primaryPath);
                   const tag = await confirmSeries("panorama", paths);
-                  if (tag) showToast(t("seriesConfirmedToast"));
+                  const err = useSeriesStore.getState().lastError;
+                  if (tag && err) showToast(`${t("seriesPartialWriteWarning")}: ${err}`);
+                  else if (tag) showToast(t("seriesConfirmedToast"));
+                  else if (err) showToast(err);
                 }}
                 className="flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/20 border border-sky-500/40 text-sky-300 hover:bg-sky-500/30 cursor-pointer"
               >
@@ -265,6 +405,9 @@ export function GridView() {
           </div>
         ) : (
           <div
+            role="listbox"
+            aria-multiselectable="true"
+            aria-label={t("gridImagesCount")}
             style={{
               height: `${rowVirtualizer.getTotalSize()}px`,
               width: "100%",
@@ -290,9 +433,11 @@ export function GridView() {
                   }}
                   className="grid"
                 >
-                  {rowShots.map((shot) => {
+                  {rowShots.map((shot, colIdx) => {
+                    const globalIdx = startIdx + colIdx;
                     const isSelected = selectedIdSet.has(shot.id);
                     const isActive = shot.id === activeId;
+                    const isTabStop = isActive || (!activeId && globalIdx === 0);
                     const dotCls = colorDotClass(shot.colorLabel);
                     const seriesHit = seriesEnabled
                       ? resolveSeriesForShot(shot, byId, byPath, dismissedIds)
@@ -302,20 +447,35 @@ export function GridView() {
                     return (
                       <div
                         key={shot.id}
+                        role="option"
+                        tabIndex={isTabStop ? 0 : -1}
+                        aria-selected={isSelected}
+                        aria-label={`${shot.displayName}${
+                          shot.flag === "pick"
+                            ? ` (${t("picked")})`
+                            : shot.flag === "reject"
+                              ? ` (${t("rejected")})`
+                              : ""
+                        }`}
+                        data-grid-card=""
+                        data-shot-id={shot.id}
                         onClick={(e) => {
                           if (e.shiftKey) {
                             setActiveId(shot.id, "range");
                           } else if (e.ctrlKey || e.metaKey) {
+                            rangeAnchorRef.current = shot.id;
                             setActiveId(shot.id, "toggle");
                           } else {
+                            rangeAnchorRef.current = shot.id;
                             setActiveId(shot.id, "single");
                           }
                         }}
                         onDoubleClick={() => {
+                          rangeAnchorRef.current = null;
                           setActiveId(shot.id, "single");
                           setLayout("loupe");
                         }}
-                        className={`group relative rounded-lg overflow-hidden bg-zinc-900 border-2 flex flex-col cursor-pointer transition-all ${
+                        className={`group relative rounded-lg overflow-hidden bg-zinc-900 border-2 flex flex-col cursor-pointer transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
                           isActive
                             ? "border-white ring-1 ring-white/40"
                             : isSelected

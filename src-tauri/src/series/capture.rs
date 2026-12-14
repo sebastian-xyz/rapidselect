@@ -138,8 +138,7 @@ pub fn hash_camera_body(serial: Option<&str>, make: Option<&str>, model: Option<
     fnv1a_64(combined.as_bytes())
 }
 
-/// Formats a stable `YYYYMMDD-HHMMSS-mmm-<4hex>` identifier for `series:<kind>:<id>` tags.
-pub fn format_series_tag_id(t_ms: i64, body_hash: u64) -> String {
+fn format_timestamp_prefix(t_ms: i64) -> String {
     let secs = t_ms.div_euclid(1000);
     let ms = t_ms.rem_euclid(1000);
     let days = secs.div_euclid(86_400);
@@ -160,101 +159,235 @@ pub fn format_series_tag_id(t_ms: i64, body_hash: u64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(month <= 2);
 
+    format!("{year:04}{month:02}{day:02}-{hour:02}{min:02}{sec:02}-{ms:03}")
+}
+
+/// Formats a stable `YYYYMMDD-HHMMSS-mmm-<4hex>` identifier for `series:<kind>:<id>` tags.
+pub fn format_series_tag_id(t_ms: i64, body_hash: u64) -> String {
     format!(
-        "{year:04}{month:02}{day:02}-{hour:02}{min:02}{sec:02}-{ms:03}-{:04x}",
+        "{}-{:04x}",
+        format_timestamp_prefix(t_ms),
         (body_hash & 0xffff) as u16
     )
 }
 
-/// Parses EXIF (`YYYY:MM:DD HH:MM:SS`) or RFC 3339 (`YYYY-MM-DDTHH:MM:SS.SSS...`) timestamps
-/// plus optional EXIF `SubSecTimeOriginal` into Unix epoch milliseconds.
-pub fn parse_capture_timestamp_ms(datetime: &str, subsec: Option<&str>) -> Option<i64> {
-    let s = datetime.trim().trim_matches('"');
-    if s.len() < 19 {
+/// Formats a collision-resistant 128-bit `YYYYMMDD-HHMMSS-mmm-<32hex>` identifier using two
+/// domain-separated 64-bit FNV-1a hashes over `kind_seg`, sorted deduplicated normalized
+/// `member_paths`, and `t_ms`. Contains only `[0-9a-f-]` (valid for `parse_series_tag`).
+pub fn format_series_tag_id_v2(kind_seg: &str, t_ms: i64, member_paths: &[&str]) -> String {
+    let mut normalized: Vec<String> = member_paths
+        .iter()
+        .map(|p| p.trim().replace('\\', "/"))
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+
+    let hash_with_domain = |domain: &[u8]| -> u64 {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(domain);
+        buf.extend_from_slice(kind_seg.as_bytes());
+        buf.push(0);
+        for p in &normalized {
+            buf.extend_from_slice(p.as_bytes());
+            buf.push(0);
+        }
+        buf.extend_from_slice(&t_ms.to_le_bytes());
+        fnv1a_64(&buf)
+    };
+
+    let h1 = hash_with_domain(b"v2a\0");
+    let h2 = hash_with_domain(b"v2b\0");
+    format!("{}-{h1:016x}{h2:016x}", format_timestamp_prefix(t_ms))
+}
+
+/// Returns whether `year` is a Gregorian leap year.
+pub fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Returns the exact number of calendar days in `(year, month)` under the proleptic Gregorian
+/// calendar, or `None` if `month` is outside `1..=12`.
+pub fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+fn parse_ascii_digits(s: &str, expected_len: usize) -> Option<i64> {
+    if s.len() != expected_len || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let min: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
-    {
+    s.parse::<i64>().ok()
+}
+
+fn parse_date_ymd(s: &str, sep: u8) -> Option<(i64, i64, i64)> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != sep || b[7] != sep {
         return None;
     }
+    let year = parse_ascii_digits(&s[0..4], 4)?;
+    let month = parse_ascii_digits(&s[5..7], 2)?;
+    let day = parse_ascii_digits(&s[8..10], 2)?;
+    let max_day = i64::from(days_in_month(year, u32::try_from(month).ok()?)?);
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    Some((year, month, day))
+}
 
-    // Extract fractional seconds either from explicit SubSec tag or inline `.123`
-    let frac_str = subsec
-        .map(|v| v.trim().trim_matches('"'))
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            let tail = s.get(19..)?;
-            let after_dot = tail.strip_prefix('.')?;
-            let digits: String = after_dot
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if digits.is_empty() {
-                None
-            } else {
-                // Handled below via inline parsing
-                Some(after_dot)
-            }
-        });
-
-    let ms = frac_str.map(parse_subsec_ms).unwrap_or(0);
-    let tz_offset_secs = s.get(19..).map(parse_tz_offset_secs).unwrap_or(0);
-
-    // Howard Hinnant's days-from-civil algorithm
+fn civil_to_days_since_epoch(year: i64, month: i64, day: i64) -> i64 {
+    // Howard Hinnant's days-from-civil algorithm (accurate across Gregorian leap years)
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days_since_epoch = era * 146_097 + doe - 719_468;
+    era * 146_097 + doe - 719_468
+}
 
-    let total_secs = days_since_epoch * 86_400 + hour * 3_600 + min * 60 + sec - tz_offset_secs;
-    Some(total_secs * 1_000 + ms)
+/// Strictly parses optional fractional seconds (`.5` -> 500ms, `.34` -> 340ms, `.349` -> 349ms)
+/// followed by an optional RFC 3339 / ISO 8601 timezone offset (`Z`, `z`, `+HH:MM`, `-HH:MM`,
+/// `+HHMM`, `-HHMM`, `+HH`, `-HH`), rejecting malformed offsets or trailing garbage.
+fn parse_tail_ms_and_tz(tail: &str) -> Option<(i64, i64)> {
+    if !tail.is_ascii() {
+        return None;
+    }
+    let (ms, tz_part) = if let Some(rest) = tail.strip_prefix('.') {
+        let frac_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 {
+            return None;
+        }
+        (parse_subsec_ms(&rest[..frac_len]), &rest[frac_len..])
+    } else {
+        (0, tail)
+    };
+
+    let tz_offset_secs = match tz_part {
+        "" | "Z" | "z" => 0,
+        _ => {
+            let (sign, rest) = if let Some(r) = tz_part.strip_prefix('+') {
+                (1i64, r)
+            } else {
+                let r = tz_part.strip_prefix('-')?;
+                (-1i64, r)
+            };
+            let (h, m) = if rest.len() == 5 && rest.as_bytes()[2] == b':' {
+                (
+                    parse_ascii_digits(&rest[0..2], 2)?,
+                    parse_ascii_digits(&rest[3..5], 2)?,
+                )
+            } else if rest.len() == 4 {
+                (
+                    parse_ascii_digits(&rest[0..2], 2)?,
+                    parse_ascii_digits(&rest[2..4], 2)?,
+                )
+            } else if rest.len() == 2 {
+                (parse_ascii_digits(rest, 2)?, 0)
+            } else {
+                return None;
+            };
+            if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+                return None;
+            }
+            sign * (h * 3_600 + m * 60)
+        }
+    };
+
+    Some((ms, tz_offset_secs))
+}
+
+/// Strictly parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]`) or date-only
+/// ISO string (`YYYY-MM-DD`) into Unix epoch milliseconds. Rejects invalid Gregorian dates,
+/// out-of-range times/offsets, wrong separators, and trailing garbage (RS-045).
+pub fn parse_rfc3339_ms(input: &str) -> Option<i64> {
+    let s = input.trim();
+    if !s.is_ascii() {
+        return None;
+    }
+    if s.len() == 10 {
+        let (year, month, day) = parse_date_ymd(s, b'-')?;
+        return civil_to_days_since_epoch(year, month, day).checked_mul(86_400_000);
+    }
+    if s.len() < 19 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (year, month, day) = parse_date_ymd(&s[0..10], b'-')?;
+    let hour = parse_ascii_digits(&s[11..13], 2)?;
+    let min = parse_ascii_digits(&s[14..16], 2)?;
+    let sec = parse_ascii_digits(&s[17..19], 2)?;
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+
+    let (ms, tz_offset_secs) = parse_tail_ms_and_tz(&s[19..])?;
+    let days = civil_to_days_since_epoch(year, month, day);
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?
+        .checked_sub(tz_offset_secs)?;
+    total_secs.checked_mul(1_000)?.checked_add(ms)
+}
+
+/// Parses EXIF (`YYYY:MM:DD HH:MM:SS`) or RFC 3339 (`YYYY-MM-DDTHH:MM:SS.SSS...`) timestamps
+/// plus optional EXIF `SubSecTimeOriginal` into Unix epoch milliseconds with strict calendar,
+/// time, separator, and timezone validation (RS-045).
+pub fn parse_capture_timestamp_ms(datetime: &str, subsec: Option<&str>) -> Option<i64> {
+    let s = datetime.trim().trim_matches('"');
+    if !s.is_ascii() || s.len() < 19 {
+        return None;
+    }
+    let b = s.as_bytes();
+    let (date_sep, dt_sep_ok) = if b[4] == b':' && b[7] == b':' {
+        (b':', matches!(b[10], b' ' | b'T'))
+    } else if b[4] == b'-' && b[7] == b'-' {
+        (b'-', matches!(b[10], b'T' | b't' | b' '))
+    } else {
+        return None;
+    };
+    if !dt_sep_ok || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+
+    let (year, month, day) = parse_date_ymd(&s[0..10], date_sep)?;
+    let hour = parse_ascii_digits(&s[11..13], 2)?;
+    let min = parse_ascii_digits(&s[14..16], 2)?;
+    let sec = parse_ascii_digits(&s[17..19], 2)?;
+    if hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+
+    let (inline_ms, tz_offset_secs) = parse_tail_ms_and_tz(&s[19..])?;
+    let ms = if let Some(raw_sub) = subsec
+        .map(|v| v.trim().trim_matches('"'))
+        .filter(|v| !v.is_empty())
+    {
+        parse_subsec_ms(raw_sub)
+    } else {
+        inline_ms
+    };
+
+    let days = civil_to_days_since_epoch(year, month, day);
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?
+        .checked_sub(tz_offset_secs)?;
+    total_secs.checked_mul(1_000)?.checked_add(ms)
 }
 
 /// Parses a trailing RFC 3339 / ISO 8601 timezone offset (`Z`, `+HH:MM`, `-HH:MM`, `+HHMM`,
 /// `-HHMM`, `+HH`, `-HH`) after any optional fractional seconds and returns the offset in
 /// seconds east of UTC (subtract from local wall time to obtain UTC).
 pub fn parse_tz_offset_secs(tail: &str) -> i64 {
-    let after_frac = if let Some(rest) = tail.strip_prefix('.') {
-        rest.trim_start_matches(|c: char| c.is_ascii_digit())
-    } else {
-        tail
-    };
-    let tz = after_frac.trim();
-    let (sign, rest) = if let Some(r) = tz.strip_prefix('+') {
-        (1i64, r)
-    } else if let Some(r) = tz.strip_prefix('-') {
-        (-1i64, r)
-    } else {
-        return 0;
-    };
-    let (h_str, m_str) = if let Some((h, m)) = rest.split_once(':') {
-        (h, m.get(0..2).unwrap_or(m))
-    } else if let (Some(h), Some(m)) = (rest.get(0..2), rest.get(2..4)) {
-        (h, m)
-    } else if rest.len() == 2 {
-        (rest, "00")
-    } else {
-        return 0;
-    };
-    let (Ok(h), Ok(m)) = (h_str.parse::<i64>(), m_str.parse::<i64>()) else {
-        return 0;
-    };
-    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
-        return 0;
-    }
-    sign * (h * 3_600 + m * 60)
+    parse_tail_ms_and_tz(tail.trim())
+        .map(|(_, tz)| tz)
+        .unwrap_or(0)
 }
 
 fn parse_subsec_ms(raw: &str) -> i64 {
@@ -604,12 +737,21 @@ fn parse_immich_exposure_mode(v: &serde_json::Value) -> Option<u16> {
 }
 
 /// Maps server-extracted Immich EXIF metadata directly into `CaptureInfo` (zero extra HTTP calls).
+///
+/// Prefers `asset.file_created_at` (Immich v2.5.0's authoritative TZ-normalized capture timestamp),
+/// falling back to `exif_info.date_time_original`, `file_modified_at`, and `created_at` (RS-045).
 pub fn capture_from_immich_asset(asset: &ImmichAsset) -> Option<CaptureInfo> {
     let exif = asset.exif_info.as_ref();
-    let dt = exif
-        .and_then(|e| e.date_time_original.as_deref())
-        .or(asset.file_created_at.as_deref())?;
-    let t_ms = parse_capture_timestamp_ms(dt, None)?;
+    let t_ms = asset
+        .file_created_at
+        .as_deref()
+        .and_then(parse_rfc3339_ms)
+        .or_else(|| {
+            exif.and_then(|e| e.date_time_original.as_deref())
+                .and_then(|dt| parse_capture_timestamp_ms(dt, None))
+        })
+        .or_else(|| asset.file_modified_at.as_deref().and_then(parse_rfc3339_ms))
+        .or_else(|| asset.created_at.as_deref().and_then(parse_rfc3339_ms))?;
 
     let body_hash = hash_camera_body(
         None,
@@ -837,8 +979,10 @@ mod tests {
             id: "00000000-0000-4000-8000-000000000001".to_string(),
             kind: "IMAGE".to_string(),
             original_file_name: "DSC0001.ARW".to_string(),
+            original_path: None,
             file_modified_at: None,
             file_created_at: Some("2026-11-30T10:20:30Z".to_string()),
+            local_date_time: None,
             created_at: None,
             is_trashed: false,
             owner_id: "owner".to_string(),
@@ -868,5 +1012,253 @@ mod tests {
             parse_immich_exposure_mode(&serde_json::json!("Auto")),
             Some(0)
         );
+    }
+
+    #[test]
+    fn realistic_immich_v2_5_exif_dto_classifies_3_shot_hdr_without_aeb_fields() {
+        use crate::series::classify::{SeriesKind, classify_series};
+        use crate::series::cluster::RawSeries;
+        use crate::series::config::SeriesConfig;
+        use crate::series::distance::SeriesItem;
+
+        // Realistic Immich v2.5.0 ExifResponseDto JSON: omits exposureMode and exposureBias.
+        let make_asset_json = |id: &str, name: &str, ts: &str, shutter: &str| {
+            serde_json::json!({
+                "id": id,
+                "type": "IMAGE",
+                "originalFileName": name,
+                "originalPath": format!("/library/{name}"),
+                "fileCreatedAt": ts,
+                "localDateTime": ts,
+                "fileModifiedAt": ts,
+                "createdAt": ts,
+                "isTrashed": false,
+                "ownerId": "owner-1",
+                "visibility": "timeline",
+                "exifInfo": {
+                    "make": "SONY",
+                    "model": "ILCE-7M4",
+                    "exifImageWidth": 7008,
+                    "exifImageHeight": 4672,
+                    "fileSizeInByte": 38500000,
+                    "orientation": "1",
+                    "dateTimeOriginal": ts,
+                    "modifyDate": ts,
+                    "timeZone": "UTC+0",
+                    "lensModel": "FE 35mm F1.4 GM",
+                    "fNumber": 8.0,
+                    "focalLength": 35.0,
+                    "iso": 100,
+                    "exposureTime": shutter,
+                    "latitude": null,
+                    "longitude": null,
+                    "city": null,
+                    "state": null,
+                    "country": null,
+                    "description": "",
+                    "projectionType": null,
+                    "rating": null
+                }
+            })
+        };
+
+        let raw_assets = [
+            make_asset_json(
+                "11111111-1111-4111-8111-111111111111",
+                "DSC0010.ARW",
+                "2026-11-30T10:20:30.100Z",
+                "1/500",
+            ),
+            make_asset_json(
+                "22222222-2222-4222-8222-222222222222",
+                "DSC0011.ARW",
+                "2026-11-30T10:20:30.600Z",
+                "1/125",
+            ),
+            make_asset_json(
+                "33333333-3333-4333-8333-333333333333",
+                "DSC0012.ARW",
+                "2026-11-30T10:20:31.100Z",
+                "1/30",
+            ),
+        ];
+
+        let mut caps = Vec::new();
+        let mut items = Vec::new();
+        for (idx, val) in raw_assets.into_iter().enumerate() {
+            let asset: ImmichAsset = serde_json::from_value(val).unwrap();
+            let cap = capture_from_immich_asset(&asset).expect("capture parsed");
+            assert_eq!(cap.exposure_mode, None);
+            assert_eq!(cap.exposure_bias_ev, None);
+            assert!(
+                !cap.is_auto_bracket(),
+                "missing exposureMode must never falsely set is_auto_bracket()"
+            );
+            caps.push(cap);
+            let mut thumb = Box::new([0u8; crate::series::fft64::THUMB_PIXELS]);
+            for y in 0..crate::series::fft64::THUMB_DIM {
+                for x in 0..crate::series::fft64::THUMB_DIM {
+                    let base = ((x * 5 + y * 3) % 40) as u8;
+                    thumb[y * crate::series::fft64::THUMB_DIM + x] =
+                        base.saturating_add((idx as u8) * 50 + 20);
+                }
+            }
+            let feat = std::sync::Arc::new(crate::series::features::ImageFeatures {
+                source: crate::series::features::FeatureSource::Preview,
+                thumb,
+                portrait: false,
+                hist: [0.0; 64],
+                mean_luma: 40.0 + (idx as f32) * 70.0,
+                sharp: None,
+            });
+            items.push(SeriesItem {
+                shot_id: format!("immich://{}", asset.id),
+                primary_path: format!("immich://{}", asset.id),
+                preview_path: format!("immich://{}", asset.id),
+                stem: format!("DSC001{idx}"),
+                cap,
+                feat: Some(feat),
+                size_bytes: 38_500_000,
+                modified_ms: cap.t_ms,
+                companion_version: None,
+                confirmed_tags: Vec::new(),
+            });
+        }
+
+        // EV differences derived purely from exposureTime/fNumber/iso (~2 EV steps across 1/500, 1/125, 1/30)
+        let ev_mid_vs_dark = caps[1].relative_ev_diff(&caps[0]).unwrap();
+        let ev_bright_vs_dark = caps[2].relative_ev_diff(&caps[0]).unwrap();
+        assert!((ev_mid_vs_dark + 2.0).abs() < 0.1, "got {ev_mid_vs_dark}");
+        assert!(
+            (ev_bright_vs_dark + 4.06).abs() < 0.15,
+            "got {ev_bright_vs_dark}"
+        );
+
+        let raw_series = RawSeries {
+            members: vec![0, 1, 2],
+            outliers: Vec::new(),
+        };
+        let (kind, conf) = classify_series(&items, &raw_series, &SeriesConfig::default(), None);
+        assert_eq!(kind, SeriesKind::Hdr);
+        assert!(conf >= 0.7, "expected high HDR confidence, got {conf}");
+    }
+
+    #[test]
+    fn strict_rfc3339_and_capture_timestamps_reject_invalid_dates_times_and_offsets() {
+        // Fractional second precision
+        let base = parse_rfc3339_ms("2026-11-30T14:35:12Z").unwrap();
+        assert_eq!(
+            parse_rfc3339_ms("2026-11-30T14:35:12.5Z").unwrap() - base,
+            500
+        );
+        assert_eq!(
+            parse_rfc3339_ms("2026-11-30T14:35:12.34Z").unwrap() - base,
+            340
+        );
+        assert_eq!(
+            parse_rfc3339_ms("2026-11-30T14:35:12.349Z").unwrap() - base,
+            349
+        );
+        assert_eq!(
+            parse_rfc3339_ms("2026-11-30T14:35:12.349999Z").unwrap() - base,
+            349
+        );
+
+        // Leap year validation: 2024-02-29 is valid, 2026-02-29 is invalid
+        assert!(parse_rfc3339_ms("2024-02-29T12:00:00Z").is_some());
+        assert_eq!(parse_rfc3339_ms("2026-02-29T12:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("1900-02-29T12:00:00Z"), None);
+        assert!(parse_rfc3339_ms("2000-02-29T12:00:00Z").is_some());
+
+        // Invalid calendar dates
+        assert_eq!(parse_rfc3339_ms("2026-04-31T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-00-10T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-00T00:00:00Z"), None);
+
+        // Invalid times, offsets, separators, and trailing garbage
+        assert_eq!(parse_rfc3339_ms("2026-01-01T25:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-01T24:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-01T10:60:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-01T10:00:60Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-01T10:00:00+25:99"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-01T10:00:00+24:00"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-01T10:00:00+02:60"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-01T10:00:00.Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-01T10:00:00Zgarbage"), None);
+        assert_eq!(parse_rfc3339_ms("2026-01-01X10:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("2026/01/01T10:00:00Z"), None);
+        assert_eq!(
+            parse_capture_timestamp_ms("2026:02:29 10:00:00", None),
+            None
+        );
+        assert_eq!(
+            parse_capture_timestamp_ms("2026:04:31 10:00:00", None),
+            None
+        );
+        assert_eq!(
+            parse_capture_timestamp_ms("2026:01:01 25:00:00", None),
+            None
+        );
+    }
+
+    #[test]
+    fn capture_from_immich_asset_prefers_authoritative_file_created_at_over_exif() {
+        let asset = ImmichAsset {
+            id: "00000000-0000-4000-8000-000000000009".to_string(),
+            kind: "IMAGE".to_string(),
+            original_file_name: "DSC0009.ARW".to_string(),
+            original_path: None,
+            file_modified_at: Some("2026-11-30T18:00:00.000Z".to_string()),
+            file_created_at: Some("2026-11-30T10:20:30.250Z".to_string()),
+            local_date_time: Some("2026-11-30T12:20:30.250Z".to_string()),
+            created_at: Some("2026-12-01T00:00:00.000Z".to_string()),
+            is_trashed: false,
+            owner_id: "owner".to_string(),
+            visibility: Some("timeline".to_string()),
+            exif_info: Some(crate::integration::immich::ImmichExifInfo {
+                // Deliberately different naive EXIF timestamp (e.g., before TZ normalization)
+                date_time_original: Some("2026-11-30T12:20:30.000Z".to_string()),
+                ..Default::default()
+            }),
+        };
+
+        let cap = capture_from_immich_asset(&asset).unwrap();
+        assert_eq!(
+            cap.t_ms,
+            parse_rfc3339_ms("2026-11-30T10:20:30.250Z").unwrap()
+        );
+    }
+
+    #[test]
+    fn format_series_tag_id_v2_distinguishes_member_sets_and_is_order_independent() {
+        let t_ms = parse_rfc3339_ms("2026-11-30T14:35:12.340Z").unwrap();
+        let body_hash = 0x1234_a3f9;
+        assert_eq!(
+            format_series_tag_id(t_ms, body_hash),
+            format_series_tag_id(t_ms, body_hash)
+        );
+
+        let id_a = format_series_tag_id_v2("hdr", t_ms, &["/shoot/a1.ARW", "/shoot/a2.ARW"]);
+        let id_b = format_series_tag_id_v2("hdr", t_ms, &["/shoot/b1.ARW", "/shoot/b2.ARW"]);
+        assert_ne!(id_a, id_b, "distinct member sets at same t_ms must differ");
+
+        let id_a_perm = format_series_tag_id_v2(
+            "hdr",
+            t_ms,
+            &["/shoot/a2.ARW", "/shoot/a1.ARW", "/shoot/a1.ARW"],
+        );
+        assert_eq!(
+            id_a, id_a_perm,
+            "permuting or duplicating member_paths must produce identical v2 ID"
+        );
+
+        assert!(
+            id_a.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
+        );
+        assert!(crate::sidecar::parse_series_tag(&format!("series:hdr:{id_a}")).is_some());
+        let suffix = id_a.rsplit('-').next().unwrap();
+        assert_eq!(suffix.len(), 32);
     }
 }

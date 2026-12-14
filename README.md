@@ -73,11 +73,11 @@ Open a folder, cull photos one-handed with arrow keys (with smart **RAW+JPG pair
 
 ## Development & Build
 
-Prerequisites: **Rust** (`cargo`), **Node.js 20+** (`npm`), and on Linux the Tauri v2 system packages (`webkit2gtk-4.1`, `gtk+-3.0`, `libsoup-3.0`).
+Prerequisites: **Rust >= 1.92** (`cargo`), **Node.js >= 22.12.0** (`^22.12.0 || ^24.0.0 || >=26.0.0`, `npm >= 10.9.0`), and on Linux the Tauri v2 system packages (`webkit2gtk-4.1`, `gtk+-3.0`, `libsoup-3.0`).
 
 ```bash
-# Install dependencies
-npm install
+# Install dependencies (use `npm ci` for reproducible & release builds)
+npm ci
 
 # Start development mode
 npm run tauri dev
@@ -93,23 +93,24 @@ cargo test --manifest-path src-tauri/Cargo.toml
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
 # Security & dependency checks
-npm run audit:deps                             # npm audit + RustSec cargo-audit
+npm run audit:deps                             # npm audit + RustSec cargo-audit + check-deps --strict
 npm run check:deps                             # 14-day cooldown, eligible updates, Tauri parity, yanks & OSV.dev
 
-# Release builds incl. checks & SHA-256 checksums (output in release-artifacts/v<version>/)
-npm run release:linux                          # AppImage + .deb + .rpm + portable .tar.gz
+# Release builds incl. checks & SHA-256 checksums
+# Output: release-artifacts/v<version>/linux/<arch>/ or release-artifacts/v<version>/macos/<arch>/
+npm run release:linux                          # AppImage + .deb + .rpm + reproducible portable .tar.gz
 npm run release:linux -- --bundles deb,rpm     # Only .deb & .rpm
 npm run release:macos                          # Universal (.dmg + .app.zip, run on macOS)
 npm run release:macos -- --arch arm64          # Apple Silicon only (faster local build)
 ```
 
-For signed & notarized macOS releases, `scripts/build-release-macos.sh` recognizes the standard Tauri v2 environment variables (`APPLE_SIGNING_IDENTITY`, plus `APPLE_API_KEY`/`APPLE_API_ISSUER`/`APPLE_API_KEY_PATH` or `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`; pass `--require-signed` to fail if no signing identity is set). All release scripts support `--help`, `--skip-checks`, and `--strict-audit`.
+For signed & notarized macOS releases, `scripts/build-release-macos.sh` recognizes the standard Tauri v2 environment variables (`APPLE_SIGNING_IDENTITY`, plus `APPLE_API_KEY`/`APPLE_API_ISSUER`/`APPLE_API_KEY_PATH` or `APPLE_ID`/`APPLE_PASSWORD`/`APPLE_TEAM_ID`; pass `--require-signed` to require a valid Developer ID certificate, notarization credentials, and post-build `codesign`, `spctl`, and `xcrun stapler validate` verification). All release scripts enforce strict dependency audits by default (pass `--allow-audit-warnings` only for local overrides) and support `--help`, `--skip-checks`, and `--strict-audit`.
 
 ### Dependency & Security Policy
 - New dependencies are only adopted once they have a **minimum release age of 14 days** (except for critical security fixes), e.g. `npm install --save-exact --before="$(date -u -d '14 days ago' +%Y-%m-%d)" <package>`.
 - Check eligible updates, cooldown compliance, Tauri Rust/JS parity, yanked crates, and live OSV.dev advisories with `npm run check:deps` (supports `--all-npm`, `--strict`, `--json`, and `--cooldown-days N`).
-- Regular security audits run via `npm run audit:deps` 
-  - `npm audit` + `cargo audit` against RustSec
+- Regular security audits run via `npm run audit:deps` (fail-closed):
+  - `npm audit` + `cargo audit` against RustSec + `python3 scripts/check-deps.py --strict`
   - install `cargo-audit` once with `cargo install cargo-audit --locked`.
 
 

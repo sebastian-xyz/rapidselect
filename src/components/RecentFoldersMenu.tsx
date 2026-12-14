@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
 import { ChevronDown, Clock, FolderOpen } from "lucide-react";
 import { useGalleryStore } from "../store/useGalleryStore";
 import { useT } from "../i18n";
@@ -14,8 +14,17 @@ export function RecentFoldersMenu({ onOpenFolder }: RecentFoldersMenuProps) {
   const recentFolders = useGalleryStore((s) => s.settings.recentFolders);
   const openFolder = useGalleryStore((s) => s.openFolder);
 
+  const menuId = useId();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  const closeMenu = (restoreFocus: boolean) => {
+    setOpen(false);
+    if (restoreFocus) {
+      triggerRef.current?.focus({ preventScroll: true });
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -24,24 +33,30 @@ export function RecentFoldersMenu({ onOpenFolder }: RecentFoldersMenuProps) {
         setOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
 
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (open && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu(true);
+    }
+  };
+
+  const handleBlur = (e: FocusEvent<HTMLDivElement>) => {
+    if (open && !rootRef.current?.contains(e.relatedTarget as Node | null)) {
+      setOpen(false);
+    }
+  };
+
   return (
-    <div ref={rootRef} className="relative flex items-center shrink-0">
+    <div ref={rootRef} onKeyDown={handleKeyDown} onBlur={handleBlur} className="relative flex items-center shrink-0">
       <button
+        type="button"
         onClick={onOpenFolder}
         title={t("openFolderShortcut")}
         className={`flex items-center gap-1.5 px-2.5 py-1.5 bg-[var(--ui-control)] hover:bg-[var(--ui-control-hover)] text-[var(--ui-text)] font-medium transition-colors cursor-pointer ${
@@ -54,8 +69,14 @@ export function RecentFoldersMenu({ onOpenFolder }: RecentFoldersMenuProps) {
 
       {recentFolders.length > 0 && (
         <button
+          ref={triggerRef}
+          type="button"
           onClick={() => setOpen((o) => !o)}
           title={t("recentFoldersTitle")}
+          aria-label={t("recentFoldersTitle")}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-controls={open ? menuId : undefined}
           className="px-1.5 py-1.5 rounded-r-md border-l border-[var(--ui-border)] bg-[var(--ui-control)] hover:bg-[var(--ui-control-hover)] text-[var(--ui-text-muted)] hover:text-[var(--ui-text)] cursor-pointer"
         >
           <ChevronDown className="w-3.5 h-3.5" />
@@ -63,7 +84,12 @@ export function RecentFoldersMenu({ onOpenFolder }: RecentFoldersMenuProps) {
       )}
 
       {open && recentFolders.length > 0 && (
-        <div className="absolute left-0 top-full mt-1.5 w-72 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-panel)] shadow-2xl py-1.5 z-50">
+        <div
+          id={menuId}
+          role="menu"
+          aria-label={t("recentFolders")}
+          className="absolute left-0 top-full mt-1.5 w-72 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-panel)] shadow-2xl py-1.5 z-50"
+        >
           <div className="px-3 py-1 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--ui-text-muted)]">
             <Clock className="w-3 h-3" />
             <span>{t("recentFolders")}</span>
@@ -74,8 +100,10 @@ export function RecentFoldersMenu({ onOpenFolder }: RecentFoldersMenuProps) {
             return (
               <button
                 key={rf.path}
+                type="button"
+                role="menuitem"
                 onClick={() => {
-                  setOpen(false);
+                  closeMenu(false);
                   void openFolder(rf.path);
                 }}
                 title={rf.path}

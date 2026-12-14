@@ -308,6 +308,103 @@ pub fn phase_shift_candidates(
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhasePeak {
+    pub dx: i32,
+    pub dy: i32,
+    pub peak: f32,
+    pub psr: f32,
+}
+
+/// Returns up to `top_k` distinct translation peaks separated by at least 2 px, ordered by
+/// descending `peak`, along with each peak's Peak-to-Sidelobe Ratio (`psr`).
+///
+/// Sidelobe statistics exclude a Chebyshev radius of `3` px around each candidate peak `(dx, dy)`
+/// within the search window `|dx| <= max_shift_px && |dy| <= max_shift_px`.
+pub fn phase_shift_candidates_with_psr(
+    fa: &[C32; THUMB_PIXELS],
+    fb: &[C32; THUMB_PIXELS],
+    max_shift_px: i32,
+    top_k: usize,
+) -> Vec<PhasePeak> {
+    if top_k == 0 {
+        return Vec::new();
+    }
+    let limit = max_shift_px.clamp(0, (THUMB_DIM / 2) as i32);
+    let Some(cross) = cross_power_surface(fa, fb) else {
+        return Vec::new();
+    };
+
+    let mut scored: Vec<(f32, i32, i32)> = Vec::new();
+    for y in 0..THUMB_DIM {
+        let dy = wrap_coord(y);
+        if dy.abs() > limit {
+            continue;
+        }
+        let row = y * THUMB_DIM;
+        for x in 0..THUMB_DIM {
+            let dx = wrap_coord(x);
+            if dx.abs() > limit {
+                continue;
+            }
+            let val = cross[row + x].re;
+            if val.is_finite() {
+                scored.push((val, dx, dy));
+            }
+        }
+    }
+
+    if scored.is_empty() {
+        return Vec::new();
+    }
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut out: Vec<PhasePeak> = Vec::with_capacity(top_k);
+    for &(peak, dx, dy) in &scored {
+        if out.len() >= top_k {
+            break;
+        }
+        let too_close = out
+            .iter()
+            .any(|p| (p.dx - dx).abs() <= 1 && (p.dy - dy).abs() <= 1);
+        if too_close {
+            continue;
+        }
+
+        let mut sum = 0.0f64;
+        let mut sum2 = 0.0f64;
+        let mut count = 0usize;
+        for &(val, sx, sy) in &scored {
+            if (sx - dx).abs().max((sy - dy).abs()) <= 3 {
+                continue;
+            }
+            let v = f64::from(val);
+            sum += v;
+            sum2 += v * v;
+            count += 1;
+        }
+
+        let psr = if count < 16 {
+            0.0
+        } else {
+            let inv_n = 1.0 / (count as f64);
+            let mean = sum * inv_n;
+            let var = (sum2 * inv_n - mean * mean).max(0.0);
+            let std = var.sqrt();
+            if !std.is_finite() || std <= 1e-6 {
+                0.0
+            } else {
+                ((f64::from(peak) - mean) / std).max(0.0) as f32
+            }
+        };
+
+        out.push(PhasePeak { dx, dy, peak, psr });
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +444,62 @@ mod tests {
             })
             .fold(0.0f32, f32::max);
         assert!(max_err < 1e-4, "roundtrip max_err={max_err}");
+    }
+
+    #[test]
+    fn phase_shift_candidates_with_psr_distinguishes_textured_flat_and_periodic() {
+        // Textured non-periodic image shifted by (+7, -4)
+        let sample = |x: f32, y: f32| -> f32 {
+            let b1 = (-((x - 24.0).powi(2) + (y - 30.0).powi(2)) / 28.0).exp() * 180.0;
+            let b2 = (-((x - 42.0).powi(2) + (y - 18.0).powi(2)) / 14.0).exp() * 140.0;
+            let b3 = (-((x - 19.0).powi(2) + (y - 45.0).powi(2)) / 20.0).exp() * 120.0;
+            let hash_noise = ((x * 12.9898 + y * 78.233).sin() * 43_758.545).fract() * 55.0;
+            b1 + b2 + b3 + hash_noise
+        };
+
+        let mut img_a = [0f32; THUMB_PIXELS];
+        let mut img_b = [0f32; THUMB_PIXELS];
+        for y in 0..THUMB_DIM {
+            for x in 0..THUMB_DIM {
+                img_a[y * THUMB_DIM + x] = sample(x as f32, y as f32);
+                img_b[y * THUMB_DIM + x] = sample(x as f32 - 7.0, y as f32 + 4.0);
+            }
+        }
+        let fa = windowed_spectrum_64(&img_a);
+        let fb = windowed_spectrum_64(&img_b);
+        let peaks = phase_shift_candidates_with_psr(&fa, &fb, 20, 3);
+        assert!(!peaks.is_empty(), "textured pair should produce peaks");
+        assert_eq!(peaks[0].dx, 7);
+        assert_eq!(peaks[0].dy, -4);
+        assert!(
+            peaks[0].psr > 5.0,
+            "expected sharp textured peak PSR > 5.0, got {}",
+            peaks[0].psr
+        );
+
+        // Flat / zero-variance images return empty
+        let flat = [128.0f32; THUMB_PIXELS];
+        let ff = windowed_spectrum_64(&flat);
+        assert!(phase_shift_candidates_with_psr(&ff, &ff, 20, 3).is_empty());
+
+        // Repetitive periodic sine image yields low PSR
+        let mut sine_a = [0f32; THUMB_PIXELS];
+        let mut sine_b = [0f32; THUMB_PIXELS];
+        for y in 0..THUMB_DIM {
+            for x in 0..THUMB_DIM {
+                sine_a[y * THUMB_DIM + x] = (2.0 * PI * (x as f32) / 8.0).sin() * 100.0;
+                sine_b[y * THUMB_DIM + x] = (2.0 * PI * ((x as f32) - 2.0) / 8.0).sin() * 100.0;
+            }
+        }
+        let sa = windowed_spectrum_64(&sine_a);
+        let sb = windowed_spectrum_64(&sine_b);
+        let sine_peaks = phase_shift_candidates_with_psr(&sa, &sb, 20, 3);
+        if let Some(best) = sine_peaks.first() {
+            assert!(
+                best.psr < 3.5,
+                "expected periodic sine PSR < 3.5, got {}",
+                best.psr
+            );
+        }
     }
 }

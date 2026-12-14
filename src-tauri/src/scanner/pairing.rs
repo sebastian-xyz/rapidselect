@@ -14,9 +14,9 @@ pub(crate) fn jpg_priority(ext: &str) -> u8 {
 
 fn build_single_shot(file: &MediaFile, sidecars: &HashMap<String, SidecarSummary>) -> Shot {
     let summary = sidecars.get(&file.path).cloned().unwrap_or_default();
-    let (raw_file, jpg_file) = match file.kind {
-        MediaKind::Raw => (Some(file.clone()), None),
-        MediaKind::Standard => (None, Some(file.clone())),
+    let (raw_file, jpg_file, raw_summary, jpg_summary) = match file.kind {
+        MediaKind::Raw => (Some(file.clone()), None, Some(summary.clone()), None),
+        MediaKind::Standard => (None, Some(file.clone()), None, Some(summary.clone())),
     };
 
     Shot {
@@ -32,6 +32,8 @@ fn build_single_shot(file: &MediaFile, sidecars: &HashMap<String, SidecarSummary
         rating: summary.rating,
         color_label: summary.color_label,
         has_edits: summary.has_edits,
+        raw_summary,
+        jpg_summary,
         modified_ms: file.modified_ms,
         size_bytes: file.size_bytes,
     }
@@ -69,15 +71,22 @@ pub fn build_shots(
 type PairGroup<'a> = (Vec<&'a MediaFile>, Vec<&'a MediaFile>);
 
 fn build_smart_pairs(files: &[MediaFile], sidecars: &HashMap<String, SidecarSummary>) -> Vec<Shot> {
-    // Group by (parent directory, lowercase stem) so identical filenames in different subfolders never mix!
+    // Group by (parent directory, stem) using case-sensitive keys on Unix so case-distinct
+    // directories (/root/A vs /root/a) or filenames (IMG.ARW vs img.JPG) never co-pair or co-delete!
     let mut grouped: BTreeMap<(String, String), PairGroup<'_>> = BTreeMap::new();
 
     for file in files {
-        let parent = std::path::Path::new(&file.path)
+        let parent_raw = std::path::Path::new(&file.path)
             .parent()
-            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let key = (parent, file.stem.to_ascii_lowercase());
+        #[cfg(windows)]
+        let key = (
+            parent_raw.to_ascii_lowercase(),
+            file.stem.to_ascii_lowercase(),
+        );
+        #[cfg(not(windows))]
+        let key = (parent_raw, file.stem.clone());
         let entry = grouped.entry(key).or_default();
         match file.kind {
             MediaKind::Raw => entry.0.push(file),
@@ -113,7 +122,11 @@ fn build_smart_pairs(files: &[MediaFile], sidecars: &HashMap<String, SidecarSumm
             } else {
                 jpg_summary.rating
             };
-            let color_label = raw_summary.color_label.or(jpg_summary.color_label);
+            let color_label = raw_summary
+                .color_label
+                .clone()
+                .or_else(|| jpg_summary.color_label.clone());
+            let has_edits = raw_summary.has_edits || jpg_summary.has_edits;
 
             shots.push(Shot {
                 id: format!("pair::{}", primary_raw.path),
@@ -127,7 +140,9 @@ fn build_smart_pairs(files: &[MediaFile], sidecars: &HashMap<String, SidecarSumm
                 flag,
                 rating,
                 color_label,
-                has_edits: raw_summary.has_edits,
+                has_edits,
+                raw_summary: Some(raw_summary),
+                jpg_summary: Some(jpg_summary),
                 modified_ms: primary_raw.modified_ms,
                 size_bytes: primary_raw.size_bytes + jpg.size_bytes,
             });
@@ -195,10 +210,10 @@ mod tests {
     }
 
     #[test]
-    fn smart_pair_combines_case_insensitive_raw_and_jpg() {
+    fn smart_pair_combines_same_stem_raw_and_jpg_with_mixed_extension_case() {
         let files = vec![
             mf("DSC0010", "ARW", MediaKind::Raw, 40_000_000, 100),
-            mf("dsc0010", "jpg", MediaKind::Standard, 6_000_000, 100),
+            mf("DSC0010", "jpg", MediaKind::Standard, 6_000_000, 100),
             mf("DSC0011", "ARW", MediaKind::Raw, 42_000_000, 200),
             mf("DSC0012", "JPG", MediaKind::Standard, 5_000_000, 300),
         ];
@@ -220,7 +235,7 @@ mod tests {
         let first = &paired[0];
         assert!(first.is_pair);
         assert_eq!(first.primary_path, "/shoot/DSC0010.ARW");
-        assert_eq!(first.preview_path, "/shoot/dsc0010.jpg");
+        assert_eq!(first.preview_path, "/shoot/DSC0010.jpg");
         assert_eq!(first.flag, Some(ImageFlag::Pick));
         assert_eq!(first.rating, 4);
         assert_eq!(first.color_label.as_deref(), Some("green"));
@@ -238,6 +253,36 @@ mod tests {
         // AllSeparate
         let all = build_shots(&files, &sidecars, ViewMode::AllSeparate, SortBy::NameAsc);
         assert_eq!(all.len(), 4);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn smart_pair_keeps_case_distinct_parents_and_stems_separate_on_unix() {
+        let mut raw_upper_dir = mf("IMG", "ARW", MediaKind::Raw, 40_000_000, 100);
+        raw_upper_dir.path = "/root/A/IMG.ARW".to_string();
+        let mut jpg_lower_dir = mf("IMG", "JPG", MediaKind::Standard, 5_000_000, 100);
+        jpg_lower_dir.path = "/root/a/IMG.JPG".to_string();
+
+        let dir_shots = build_shots(
+            &[raw_upper_dir, jpg_lower_dir],
+            &HashMap::new(),
+            ViewMode::SmartPair,
+            SortBy::NameAsc,
+        );
+        assert_eq!(dir_shots.len(), 2);
+        assert!(dir_shots.iter().all(|s| !s.is_pair));
+
+        let stem_shots = build_shots(
+            &[
+                mf("DSC0010", "ARW", MediaKind::Raw, 40_000_000, 100),
+                mf("dsc0010", "jpg", MediaKind::Standard, 5_000_000, 100),
+            ],
+            &HashMap::new(),
+            ViewMode::SmartPair,
+            SortBy::NameAsc,
+        );
+        assert_eq!(stem_shots.len(), 2);
+        assert!(stem_shots.iter().all(|s| !s.is_pair));
     }
 
     #[test]
@@ -274,5 +319,61 @@ mod tests {
         );
         assert_eq!(shots.len(), 2);
         assert!(shots.iter().all(|s| !s.is_pair));
+    }
+
+    #[test]
+    fn smart_pair_preserves_per_file_summaries_and_reflects_jpg_edits() {
+        let files = vec![
+            mf("DSC0050", "ARW", MediaKind::Raw, 40_000_000, 100),
+            mf("DSC0050", "JPG", MediaKind::Standard, 5_000_000, 100),
+            mf("DSC0051", "ARW", MediaKind::Raw, 41_000_000, 200),
+            mf("DSC0052", "JPG", MediaKind::Standard, 6_000_000, 300),
+        ];
+
+        let raw_meta = SidecarSummary {
+            flag: Some(ImageFlag::Pick),
+            rating: 4,
+            color_label: Some("green".to_string()),
+            has_edits: false,
+            series_tags: vec!["series:hdr:20260101-000000-000-1111".to_string()],
+        };
+        let jpg_meta = SidecarSummary {
+            flag: Some(ImageFlag::Reject),
+            rating: 2,
+            color_label: Some("red".to_string()),
+            has_edits: true,
+            series_tags: Vec::new(),
+        };
+
+        let mut sidecars = HashMap::new();
+        sidecars.insert("/shoot/DSC0050.ARW".to_string(), raw_meta.clone());
+        sidecars.insert("/shoot/DSC0050.JPG".to_string(), jpg_meta.clone());
+        sidecars.insert("/shoot/DSC0051.ARW".to_string(), raw_meta.clone());
+        sidecars.insert("/shoot/DSC0052.JPG".to_string(), jpg_meta.clone());
+
+        let shots = build_shots(&files, &sidecars, ViewMode::SmartPair, SortBy::NameAsc);
+        assert_eq!(shots.len(), 3);
+
+        let pair = &shots[0];
+        assert!(pair.is_pair);
+        assert!(
+            pair.has_edits,
+            "paired shot has_edits must reflect JPG edits when RAW has none"
+        );
+        assert_eq!(pair.flag, Some(ImageFlag::Pick));
+        assert_eq!(pair.rating, 4);
+        assert_eq!(pair.color_label.as_deref(), Some("green"));
+        assert_eq!(pair.raw_summary.as_ref(), Some(&raw_meta));
+        assert_eq!(pair.jpg_summary.as_ref(), Some(&jpg_meta));
+
+        let single_raw = &shots[1];
+        assert!(!single_raw.is_pair);
+        assert_eq!(single_raw.raw_summary.as_ref(), Some(&raw_meta));
+        assert!(single_raw.jpg_summary.is_none());
+
+        let single_jpg = &shots[2];
+        assert!(!single_jpg.is_pair);
+        assert!(single_jpg.raw_summary.is_none());
+        assert_eq!(single_jpg.jpg_summary.as_ref(), Some(&jpg_meta));
     }
 }

@@ -45,6 +45,10 @@ impl SeriesWeights {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SeriesOverrides {
@@ -64,6 +68,8 @@ pub struct SeriesOverrides {
     pub detect_focus_stack: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detect_panorama: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pano_graph_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +87,8 @@ pub struct SeriesConfig {
     pub detect_hdr: bool,
     pub detect_focus_stack: bool,
     pub detect_panorama: bool,
+    #[serde(default = "default_true")]
+    pub pano_graph_enabled: bool,
     pub hdr_min_ev: f32,
     pub stack_min_owners: usize,
 }
@@ -99,7 +107,7 @@ pub enum ConfigDiff {
     CutOrClassifyOnly,
     /// Weights or `patience` changed -> re-run clustering reusing cached `PairContent`.
     Recluster,
-    /// `max_shift` changed -> drop `PairContent` cache (keep features & spectra), re-cluster.
+    /// `max_shift`, portrait mode, or `pano_graph_enabled` changed -> drop `PairContent` cache (keep features & spectra), re-cluster.
     DropPairCache,
     /// `max_gap_s` changed -> rebuild time clusters and re-cluster (still zero file I/O).
     RebuildTimeClusters,
@@ -126,6 +134,7 @@ impl SeriesConfig {
             detect_hdr: true,
             detect_focus_stack: true,
             detect_panorama: true,
+            pano_graph_enabled: true,
             hdr_min_ev: 0.7,
             stack_min_owners: 3,
         };
@@ -194,6 +203,7 @@ impl SeriesConfig {
             detect_hdr: o.detect_hdr.unwrap_or(p.detect_hdr),
             detect_focus_stack: o.detect_focus_stack.unwrap_or(p.detect_focus_stack),
             detect_panorama: o.detect_panorama.unwrap_or(p.detect_panorama),
+            pano_graph_enabled: o.pano_graph_enabled.unwrap_or(p.pano_graph_enabled),
             ..p
         }
     }
@@ -231,6 +241,7 @@ impl SeriesConfig {
             || self.detect_hdr != next.detect_hdr
             || self.detect_focus_stack != next.detect_focus_stack
             || self.detect_panorama != next.detect_panorama
+            || self.pano_graph_enabled != next.pano_graph_enabled
             || self.max_series_len != next.max_series_len
             || (self.hdr_min_ev - next.hdr_min_ev).abs() > 1e-4
             || self.stack_min_owners != next.stack_min_owners

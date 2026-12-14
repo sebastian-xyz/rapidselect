@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::scanner::ViewMode;
@@ -100,24 +101,111 @@ fn settings_file_path() -> Option<PathBuf> {
     )
 }
 
+fn corrupt_backup_path(path: &Path, unix_secs: u64, attempt: u32) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    if attempt == 0 {
+        name.push(format!(".corrupt.{unix_secs}"));
+    } else {
+        name.push(format!(".corrupt.{unix_secs}.{attempt}"));
+    }
+    PathBuf::from(name)
+}
+
+fn preserve_corrupt_settings_backup(path: &Path, raw_bytes: &[u8]) -> Option<PathBuf> {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    for attempt in 0..100u32 {
+        let candidate = corrupt_backup_path(path, unix_secs, attempt);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                if file.write_all(raw_bytes).is_ok() {
+                    let _ = file.sync_all();
+                    return Some(candidate);
+                }
+                let _ = fs::remove_file(&candidate);
+                return None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Loads `AppSettings` from `path`, returning `(settings, warning)`.
+///
+/// - Missing file (`ErrorKind::NotFound`): returns `(AppSettings::default(), None)`.
+/// - Unparseable / corrupt file: preserves the original bytes in a non-clobbering
+///   `.corrupt.<unix_secs>` backup copy alongside `path`, logs a diagnostic to stderr,
+///   and returns `(AppSettings::default(), Some(warning))`.
+pub fn load_settings_from_path(path: &Path) -> (AppSettings, Option<String>) {
+    let raw_bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (AppSettings::default(), None);
+        }
+        Err(e) => {
+            let warning = format!(
+                "Failed to read settings file {} ({e}); loaded defaults.",
+                path.display()
+            );
+            eprintln!("[settings] {warning}");
+            return (AppSettings::default(), Some(warning));
+        }
+    };
+
+    match serde_json::from_slice::<AppSettings>(&raw_bytes) {
+        Ok(settings) => (settings, None),
+        Err(parse_err) => {
+            let warning = match preserve_corrupt_settings_backup(path, &raw_bytes) {
+                Some(backup_path) => format!(
+                    "Settings file {} is corrupt ({parse_err}); preserved backup at {} and loaded defaults.",
+                    path.display(),
+                    backup_path.display()
+                ),
+                None => format!(
+                    "Settings file {} is corrupt ({parse_err}); failed to write backup copy and loaded defaults.",
+                    path.display()
+                ),
+            };
+            eprintln!("[settings] {warning}");
+            (AppSettings::default(), Some(warning))
+        }
+    }
+}
+
 pub fn load_settings() -> AppSettings {
     let Some(path) = settings_file_path() else {
         return AppSettings::default();
     };
-    let Ok(content) = fs::read_to_string(&path) else {
-        return AppSettings::default();
-    };
-    serde_json::from_str(&content).unwrap_or_default()
+    let (settings, _warning) = load_settings_from_path(&path);
+    settings
+}
+
+pub(crate) fn write_settings_file(path: &Path, settings: &AppSettings) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(settings)?;
+    crate::sidecar::rrdata::write_file_atomic_with_mode(path, json.as_bytes(), Some(0o600))?;
+    Ok(())
 }
 
 pub fn save_settings(settings: &AppSettings) -> Result<()> {
     let path = settings_file_path().context("Could not determine OS config directory")?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(settings)?;
-    crate::sidecar::rrdata::write_file_atomic(&path, json.as_bytes())?;
-    Ok(())
+    write_settings_file(&path, settings)
 }
 
 #[cfg(test)]
@@ -160,5 +248,139 @@ mod tests {
             settings.recent_folders[0].last_stem.as_deref(),
             Some("IMG_5_NEW")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_settings_file_enforces_and_preserves_0600_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SETTINGS_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rapidselect_settings_perms_{}_{}",
+            std::process::id(),
+            SETTINGS_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("settings.json");
+
+        // Brand-new settings.json must be created with 0600 permissions
+        let mut settings = AppSettings {
+            theme: "light".to_string(),
+            ..AppSettings::default()
+        };
+        write_settings_file(&path, &settings).unwrap();
+        let initial_mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            initial_mode, 0o600,
+            "new settings.json must be created with 0600 permissions"
+        );
+
+        // Overwriting an existing 0600 settings.json must preserve 0600 permissions
+        settings.auto_advance = true;
+        write_settings_file(&path, &settings).unwrap();
+        let replaced_mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            replaced_mode, 0o600,
+            "atomic replacement of settings.json must preserve 0600 permissions"
+        );
+
+        let loaded: AppSettings =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.theme, "light");
+        assert!(loaded.auto_advance);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_settings_from_path_preserves_corrupt_file_and_returns_defaults() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static CORRUPT_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rapidselect_settings_corrupt_{}_{}",
+            std::process::id(),
+            CORRUPT_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Missing file returns defaults with no warning and creates no backups
+        let (missing_settings, missing_warn) = load_settings_from_path(&path);
+        assert!(missing_warn.is_none());
+        assert_eq!(missing_settings.theme, AppSettings::default().theme);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        // Corrupt JSON returns defaults + warning and writes a non-clobbering .corrupt backup
+        let corrupt_payload = "{not valid json";
+        fs::write(&path, corrupt_payload).unwrap();
+
+        let (loaded, warning) = load_settings_from_path(&path);
+        let warning_msg = warning.expect("corrupt settings must return a warning");
+        assert!(
+            warning_msg.contains("corrupt") && warning_msg.contains(".corrupt."),
+            "unexpected warning message: {warning_msg}"
+        );
+        assert_eq!(loaded.theme, AppSettings::default().theme);
+        assert_eq!(loaded.confirm_delete, AppSettings::default().confirm_delete);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            corrupt_payload,
+            "original corrupt settings file must not be silently overwritten"
+        );
+
+        let backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("settings.json.corrupt."))
+            })
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "expected exactly one .corrupt backup file"
+        );
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), corrupt_payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&backups[0])
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "corrupt settings backup must have 0600 permissions"
+            );
+        }
+
+        // Loading a second time must not clobber the first backup
+        let (_loaded2, warning2) = load_settings_from_path(&path);
+        assert!(warning2.is_some());
+        let backups_after_second: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("settings.json.corrupt."))
+            })
+            .collect();
+        assert_eq!(
+            backups_after_second.len(),
+            2,
+            "repeated corrupt loads must preserve previous backups without clobbering"
+        );
+        for backup in &backups_after_second {
+            assert_eq!(fs::read_to_string(backup).unwrap(), corrupt_payload);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

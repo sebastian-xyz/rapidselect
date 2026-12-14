@@ -46,6 +46,9 @@ export default function App() {
   const showHelp = useGalleryStore((s) => s.showHelp);
   const showBatch = useGalleryStore((s) => s.showBatch);
   const showImmichBrowser = useGalleryStore((s) => s.showImmichBrowser);
+  const pendingDeleteShots = useGalleryStore((s) => s.pendingDeleteShots);
+  const pendingSetReject = useSeriesStore((s) => s.pendingSetReject);
+  const initialized = useGalleryStore((s) => s.initialized);
   const shootingProfileAsked = useGalleryStore((s) => s.settings.shootingProfileAsked ?? true);
 
   const init = useGalleryStore((s) => s.init);
@@ -59,6 +62,14 @@ export default function App() {
   const applySeriesUpdated = useSeriesStore((s) => s.applyUpdatedEvent);
 
   const hasSource = Boolean(folderPath || sourceMode === "immich");
+  const hasOpenModal =
+    showSettings ||
+    showHelp ||
+    showImmichBrowser ||
+    showBatch ||
+    (initialized && !shootingProfileAsked) ||
+    pendingDeleteShots.length > 0 ||
+    pendingSetReject !== null;
 
   const [isDragging, setIsDragging] = useState(false);
 
@@ -88,8 +99,14 @@ export default function App() {
     listen<string>("folder-changed", (event) => {
       if (folderTimer !== null) window.clearTimeout(folderTimer);
       folderTimer = window.setTimeout(() => {
-        const current = useGalleryStore.getState().folderPath;
-        if (current && pathsEqual(current, event.payload)) {
+        const state = useGalleryStore.getState();
+        const current = state.folderPath;
+        if (
+          !state.loading &&
+          state.sourceMode === "local" &&
+          current &&
+          pathsEqual(current, event.payload)
+        ) {
           void refreshFolderSilently(current);
         }
       }, 450);
@@ -105,6 +122,7 @@ export default function App() {
         event.payload.generation,
         event.payload.updates,
         event.payload.done,
+        event.payload.failedCount,
       );
     })
       .then((fn) => {
@@ -199,64 +217,89 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#121214] text-[var(--ui-text)] overflow-hidden relative">
-      {!lightsOut && <TopBar onOpenFolder={handleOpenFolder} />}
+      <div
+        className="flex-1 min-h-0 flex flex-col overflow-hidden"
+        inert={hasOpenModal || undefined}
+        aria-hidden={hasOpenModal || undefined}
+      >
+        {!lightsOut && <TopBar onOpenFolder={handleOpenFolder} />}
 
-      {lightsOut && hasSource && (
-        <button
-          onClick={toggleLightsOut}
-          title={t("showBarsTitle")}
-          className="fixed top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 px-3 py-1 rounded-full bg-zinc-900/75 hover:bg-zinc-800 border border-zinc-700/70 text-[11px] text-zinc-300 opacity-30 hover:opacity-100 transition-opacity cursor-pointer"
-        >
-          <Eye className="w-3.5 h-3.5" />
-          <span>{t("showBars")}</span>
-        </button>
-      )}
-
-      {error && (
-        <div className="px-4 py-2 bg-rose-950/80 border-b border-rose-800/70 text-rose-200 text-xs flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
-            <span className="truncate">{error}</span>
-          </div>
-          <button onClick={clearError} className="p-0.5 hover:text-white cursor-pointer">
-            <X className="w-3.5 h-3.5" />
+        {lightsOut && hasSource && (
+          <button
+            type="button"
+            onClick={toggleLightsOut}
+            title={t("showBarsTitle")}
+            className="fixed top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 px-3 py-1 rounded-full bg-zinc-900/75 hover:bg-zinc-800 border border-zinc-700/70 text-[11px] text-zinc-300 opacity-30 hover:opacity-100 transition-opacity cursor-pointer"
+          >
+            <Eye className="w-3.5 h-3.5" />
+            <span>{t("showBars")}</span>
           </button>
-        </div>
-      )}
+        )}
 
-      {!hasSource ? (
-        <EmptyState isDragging={isDragging} onOpenFolder={handleOpenFolder} />
-      ) : loading ? (
-        <div className="flex-1 flex flex-col items-center justify-center gap-3 text-zinc-400 text-sm">
-          <Loader2 className="w-6 h-6 animate-spin text-emerald-400" />
-          <span>{sourceMode === "immich" ? t("immichLoading") : t("scanning")}</span>
-        </div>
-      ) : (
-        <div className="flex-1 min-h-0 flex overflow-hidden">
-          <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-            {layout === "loupe" && <LoupeView />}
-            {layout === "grid" && <GridView />}
-            {layout === "compare" && <CompareView />}
-
-            {layout !== "grid" && showFilmstrip && !lightsOut && <Filmstrip />}
+        {error && (
+          <div
+            role="alert"
+            aria-live="assertive"
+            className="px-4 py-2 bg-rose-950/80 border-b border-rose-800/70 text-rose-200 text-xs flex items-center justify-between gap-2"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+              <span className="truncate">{error}</span>
+            </div>
+            <button
+              type="button"
+              aria-label={t("close")}
+              title={t("close")}
+              onClick={clearError}
+              className="p-0.5 hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
+        )}
 
-          {showInfo && !lightsOut && <InfoOverlay />}
-        </div>
-      )}
+        {loading ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex-1 flex flex-col items-center justify-center gap-3 text-zinc-400 text-sm"
+          >
+            <Loader2 className="w-6 h-6 animate-spin text-emerald-400" />
+            <span>{sourceMode === "immich" ? t("immichLoading") : t("scanning")}</span>
+          </div>
+        ) : !hasSource ? (
+          <EmptyState isDragging={isDragging} onOpenFolder={handleOpenFolder} />
+        ) : (
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+              {layout === "loupe" && <LoupeView />}
+              {layout === "grid" && <GridView />}
+              {layout === "compare" && <CompareView />}
 
-      {/* Subtle status toast */}
-      {toast && (
-        <div className="fixed bottom-5 right-5 z-40 px-3.5 py-2 rounded-lg bg-zinc-900/95 border border-zinc-700 text-xs text-zinc-100 shadow-2xl pointer-events-none">
-          {toast}
-        </div>
-      )}
+              {layout !== "grid" && showFilmstrip && !lightsOut && <Filmstrip />}
+            </div>
+
+            {showInfo && !lightsOut && <InfoOverlay />}
+          </div>
+        )}
+
+        {/* Subtle status toast */}
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-5 right-5 z-40 px-3.5 py-2 rounded-lg bg-zinc-900/95 border border-zinc-700 text-xs text-zinc-100 shadow-2xl pointer-events-none"
+          >
+            {toast}
+          </div>
+        )}
+      </div>
 
       {showSettings && <SettingsModal />}
       {showHelp && <ShortcutHelp />}
       {showImmichBrowser && <ImmichBrowserModal />}
       {showBatch && (sourceMode === "immich" ? <ImmichAlbumModal /> : <BatchExportModal />)}
-      {!shootingProfileAsked && <ShootingProfileModal />}
+      {initialized && !shootingProfileAsked && <ShootingProfileModal />}
       <SetRejectConfirmModal />
       <DeleteConfirmModal />
     </div>
