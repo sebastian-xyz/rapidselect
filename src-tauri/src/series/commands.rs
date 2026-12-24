@@ -2,6 +2,7 @@
 //! live zero-I/O config recalculation, and persistent `series:<kind>:<id>` tag management.
 
 use rayon::prelude::*;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
@@ -16,7 +17,7 @@ use crate::settings::save_settings;
 use crate::sidecar::{parse_series_tag, remove_series_tag, set_series_tag};
 
 use super::capture::{
-    CaptureInfo, capture_from_immich_asset, format_series_tag_id, read_local_capture_info,
+    CaptureInfo, capture_from_immich_asset, format_series_tag_id_v2, read_local_capture_info,
 };
 use super::classify::SeriesKind;
 use super::cluster::{cluster_log, time_clusters};
@@ -24,9 +25,35 @@ use super::config::{SeriesConfig, SeriesOverrides, ShootingProfile};
 use super::distance::{DistCache, SeriesItem};
 use super::features::{compute_local_features, features_from_encoded_bytes};
 use super::{
-    ActiveSeriesSession, SeriesClustersEvent, SeriesUpdatedEvent, build_all_session_dtos,
-    build_cluster_dtos, build_confirmed_dtos, clusters_by_priority,
+    ActiveSeriesSession, SeriesClustersEvent, SeriesUpdatedEvent,
+    build_all_session_dtos_with_warnings, build_cluster_dtos_with_warnings,
+    build_confirmed_dtos_with_warnings, clusters_by_priority, install_worker_cluster_result,
+    series_item_feature_key, validate_and_apply_merge, validate_and_apply_split,
 };
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesTagMutationResult {
+    pub tag: String,
+    pub succeeded_paths: Vec<String>,
+    pub failed_paths: Vec<String>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn shot_companion_version(shot: &crate::scanner::Shot) -> Option<(u64, i64)> {
+    if let Some(raw) = &shot.raw_file
+        && raw.path != shot.preview_path
+    {
+        return Some((raw.size_bytes, raw.modified_ms));
+    }
+    if let Some(jpg) = &shot.jpg_file
+        && jpg.path != shot.preview_path
+    {
+        return Some((jpg.size_bytes, jpg.modified_ms));
+    }
+    None
+}
 
 #[tauri::command]
 pub fn get_series_presets() -> Vec<SeriesConfig> {
@@ -81,10 +108,21 @@ pub async fn analyze_series(
         if let Ok(mut g) = state.series.active.lock() {
             *g = None;
         }
+        let _ = app.emit(
+            "series-updated",
+            SeriesUpdatedEvent {
+                generation,
+                replace_all: true,
+                cluster_paths: Vec::new(),
+                series: Vec::new(),
+                done: true,
+                warnings: Vec::new(),
+            },
+        );
         return Ok(generation);
     }
 
-    let cfg = state.series.current_config();
+    // Config & revision are captured live right before `time_clusters` inside the worker.
 
     // Snapshot either the active Immich listing or the active local folder scan.
     // For AllSeparate we use SmartPair so a RAW and its companion JPG are never treated as a 2-shot burst.
@@ -131,6 +169,7 @@ pub async fn analyze_series(
                         .get(&shot.primary_path)
                         .map(|s| s.series_tags.clone())
                         .unwrap_or_default();
+                    let companion_version = shot_companion_version(&shot);
                     Some(SeriesItem {
                         shot_id: shot.id,
                         primary_path: shot.primary_path,
@@ -140,6 +179,7 @@ pub async fn analyze_series(
                         feat: None,
                         size_bytes: shot.size_bytes,
                         modified_ms: shot.modified_ms,
+                        companion_version,
                         confirmed_tags,
                     })
                 })
@@ -149,13 +189,16 @@ pub async fn analyze_series(
                 return;
             }
 
-            let clusters = time_clusters(&mut items, &cfg);
-            emit_phase_a(&app, generation, &items, &clusters, &cfg);
+            let live_cfg = series_state.current_config();
+            let live_cfg_rev = series_state.current_config_revision();
+            let clusters = time_clusters(&mut items, &live_cfg);
+            emit_phase_a(&app, generation, &items, &clusters, &live_cfg);
 
             let priority = clusters_by_priority(&items, &clusters, focus_path.as_deref());
             if let Ok(mut g) = series_state.active.lock() {
                 *g = Some(ActiveSeriesSession {
                     generation,
+                    config_revision: live_cfg_rev,
                     items: items.clone(),
                     clusters: clusters.clone(),
                     logs: HashMap::new(),
@@ -167,7 +210,8 @@ pub async fn analyze_series(
             }
 
             if priority.is_empty() {
-                let confirmed = build_confirmed_dtos(&items, &cfg);
+                let (confirmed, warnings) =
+                    build_confirmed_dtos_with_warnings(&items, &live_cfg, live_cfg_rev);
                 let _ = app.emit(
                     "series-updated",
                     SeriesUpdatedEvent {
@@ -176,6 +220,7 @@ pub async fn analyze_series(
                         cluster_paths: Vec::new(),
                         series: confirmed,
                         done: true,
+                        warnings,
                     },
                 );
                 return;
@@ -183,7 +228,7 @@ pub async fn analyze_series(
 
             // Phase B-D for Immich: fetch thumbnail bytes through shared PreviewCache dedup lock
             for &ci in &priority {
-                if !alive() {
+                if !alive() || series_state.current_config_revision() != live_cfg_rev {
                     return;
                 }
                 let range = clusters[ci].clone();
@@ -191,11 +236,7 @@ pub async fn analyze_series(
                     if !alive() {
                         return;
                     }
-                    let key = (
-                        items[idx].preview_path.clone(),
-                        items[idx].size_bytes,
-                        items[idx].modified_ms,
-                    );
+                    let key = series_item_feature_key(&items[idx]);
                     if let Ok(mut fc) = series_state.feature_cache.lock()
                         && let Some(hit) = fc.get(&key)
                     {
@@ -241,18 +282,39 @@ pub async fn analyze_series(
                     .iter()
                     .map(|it| it.primary_path.clone())
                     .collect();
-                let dtos =
-                    build_cluster_dtos(&items, &clusters, ci, &log, Some(&dist_cache), &live_cfg);
+                let (dtos, warnings) = build_cluster_dtos_with_warnings(
+                    &items,
+                    &clusters,
+                    ci,
+                    &log,
+                    Some(&dist_cache),
+                    &live_cfg,
+                    live_cfg_rev,
+                );
+                dist_cache.enforce_byte_limit(series_state.dist_cache_headroom());
 
-                if let Ok(mut g) = series_state.active.lock()
+                let installed = if let Ok(mut g) = series_state.active.lock()
                     && let Some(sess) = g.as_mut()
-                    && sess.generation == generation
                 {
-                    for idx in range {
-                        sess.items[idx].feat = items[idx].feat.clone();
+                    let ok = install_worker_cluster_result(
+                        sess,
+                        generation,
+                        live_cfg_rev,
+                        &items,
+                        ci,
+                        range,
+                        log,
+                        dist_cache,
+                    );
+                    if ok {
+                        series_state.enforce_dist_budget_for_session(&mut sess.dist_caches);
                     }
-                    sess.logs.insert(ci, log);
-                    sess.dist_caches.insert(ci, dist_cache);
+                    ok
+                } else {
+                    false
+                };
+                if !installed {
+                    return;
                 }
 
                 let _ = app.emit(
@@ -263,6 +325,7 @@ pub async fn analyze_series(
                         cluster_paths,
                         series: dtos,
                         done: false,
+                        warnings,
                     },
                 );
             }
@@ -272,13 +335,14 @@ pub async fn analyze_series(
                 let all_dtos = if let Ok(mut g) = series_state.active.lock()
                     && let Some(sess) = g.as_mut()
                     && sess.generation == generation
+                    && sess.config_revision == live_cfg_rev
                 {
                     sess.completed = true;
-                    Some(build_all_session_dtos(sess, &live_cfg))
+                    Some(build_all_session_dtos_with_warnings(sess, &live_cfg))
                 } else {
                     None
                 };
-                if let Some(dtos) = all_dtos {
+                if let Some((dtos, warnings)) = all_dtos {
                     let _ = app.emit(
                         "series-updated",
                         SeriesUpdatedEvent {
@@ -287,6 +351,7 @@ pub async fn analyze_series(
                             cluster_paths: Vec::new(),
                             series: dtos,
                             done: true,
+                            warnings,
                         },
                     );
                 }
@@ -309,6 +374,20 @@ pub async fn analyze_series(
     });
 
     let Some((shots, sidecars)) = local_snapshot else {
+        if let Ok(mut g) = state.series.active.lock() {
+            *g = None;
+        }
+        let _ = app.emit(
+            "series-updated",
+            SeriesUpdatedEvent {
+                generation,
+                replace_all: true,
+                cluster_paths: Vec::new(),
+                series: Vec::new(),
+                done: true,
+                warnings: Vec::new(),
+            },
+        );
         return Ok(generation);
     };
 
@@ -350,6 +429,7 @@ pub async fn analyze_series(
                     .get(&shot.primary_path)
                     .map(|s| s.series_tags.clone())
                     .unwrap_or_default();
+                let companion_version = shot_companion_version(&shot);
                 Some(SeriesItem {
                     shot_id: shot.id,
                     primary_path: shot.primary_path,
@@ -359,6 +439,7 @@ pub async fn analyze_series(
                     feat: None,
                     size_bytes: shot.size_bytes,
                     modified_ms: shot.modified_ms,
+                    companion_version,
                     confirmed_tags,
                 })
             })
@@ -368,13 +449,16 @@ pub async fn analyze_series(
             return;
         }
 
-        let clusters = time_clusters(&mut items, &cfg);
-        emit_phase_a(&app, generation, &items, &clusters, &cfg);
+        let live_cfg = series_state.current_config();
+        let live_cfg_rev = series_state.current_config_revision();
+        let clusters = time_clusters(&mut items, &live_cfg);
+        emit_phase_a(&app, generation, &items, &clusters, &live_cfg);
 
         let priority = clusters_by_priority(&items, &clusters, focus_path.as_deref());
         if let Ok(mut g) = series_state.active.lock() {
             *g = Some(ActiveSeriesSession {
                 generation,
+                config_revision: live_cfg_rev,
                 items: items.clone(),
                 clusters: clusters.clone(),
                 logs: HashMap::new(),
@@ -386,7 +470,8 @@ pub async fn analyze_series(
         }
 
         if priority.is_empty() {
-            let confirmed = build_confirmed_dtos(&items, &cfg);
+            let (confirmed, warnings) =
+                build_confirmed_dtos_with_warnings(&items, &live_cfg, live_cfg_rev);
             let _ = app.emit(
                 "series-updated",
                 SeriesUpdatedEvent {
@@ -395,6 +480,7 @@ pub async fn analyze_series(
                     cluster_paths: Vec::new(),
                     series: confirmed,
                     done: true,
+                    warnings,
                 },
             );
             return;
@@ -402,7 +488,7 @@ pub async fn analyze_series(
 
         // Phase B-D per time cluster in priority order
         for &ci in &priority {
-            if !alive() {
+            if !alive() || series_state.current_config_revision() != live_cfg_rev {
                 return;
             }
             let range = clusters[ci].clone();
@@ -412,11 +498,7 @@ pub async fn analyze_series(
             {
                 if let Ok(mut fc) = series_state.feature_cache.lock() {
                     for idx in range.clone() {
-                        let key = (
-                            items[idx].preview_path.clone(),
-                            items[idx].size_bytes,
-                            items[idx].modified_ms,
-                        );
+                        let key = series_item_feature_key(&items[idx]);
                         if let Some(hit) = fc.get(&key) {
                             items[idx].feat = Some(hit);
                         } else {
@@ -454,11 +536,7 @@ pub async fn analyze_series(
                 if let Ok(mut fc) = series_state.feature_cache.lock() {
                     for (idx, feat_opt) in computed {
                         if let Some(arc) = feat_opt {
-                            let key = (
-                                items[idx].preview_path.clone(),
-                                items[idx].size_bytes,
-                                items[idx].modified_ms,
-                            );
+                            let key = series_item_feature_key(&items[idx]);
                             fc.put(key, Arc::clone(&arc));
                             items[idx].feat = Some(arc);
                         }
@@ -477,18 +555,39 @@ pub async fn analyze_series(
                 .iter()
                 .map(|it| it.primary_path.clone())
                 .collect();
-            let dtos =
-                build_cluster_dtos(&items, &clusters, ci, &log, Some(&dist_cache), &live_cfg);
+            let (dtos, warnings) = build_cluster_dtos_with_warnings(
+                &items,
+                &clusters,
+                ci,
+                &log,
+                Some(&dist_cache),
+                &live_cfg,
+                live_cfg_rev,
+            );
+            dist_cache.enforce_byte_limit(series_state.dist_cache_headroom());
 
-            if let Ok(mut g) = series_state.active.lock()
+            let installed = if let Ok(mut g) = series_state.active.lock()
                 && let Some(sess) = g.as_mut()
-                && sess.generation == generation
             {
-                for idx in range {
-                    sess.items[idx].feat = items[idx].feat.clone();
+                let ok = install_worker_cluster_result(
+                    sess,
+                    generation,
+                    live_cfg_rev,
+                    &items,
+                    ci,
+                    range,
+                    log,
+                    dist_cache,
+                );
+                if ok {
+                    series_state.enforce_dist_budget_for_session(&mut sess.dist_caches);
                 }
-                sess.logs.insert(ci, log);
-                sess.dist_caches.insert(ci, dist_cache);
+                ok
+            } else {
+                false
+            };
+            if !installed {
+                return;
             }
 
             let _ = app.emit(
@@ -499,6 +598,7 @@ pub async fn analyze_series(
                     cluster_paths,
                     series: dtos,
                     done: false,
+                    warnings,
                 },
             );
         }
@@ -508,13 +608,14 @@ pub async fn analyze_series(
             let all_dtos = if let Ok(mut g) = series_state.active.lock()
                 && let Some(sess) = g.as_mut()
                 && sess.generation == generation
+                && sess.config_revision == live_cfg_rev
             {
                 sess.completed = true;
-                Some(build_all_session_dtos(sess, &live_cfg))
+                Some(build_all_session_dtos_with_warnings(sess, &live_cfg))
             } else {
                 None
             };
-            if let Some(dtos) = all_dtos {
+            if let Some((dtos, warnings)) = all_dtos {
                 let _ = app.emit(
                     "series-updated",
                     SeriesUpdatedEvent {
@@ -523,6 +624,7 @@ pub async fn analyze_series(
                         cluster_paths: Vec::new(),
                         series: dtos,
                         done: true,
+                        warnings,
                     },
                 );
             }
@@ -559,8 +661,8 @@ fn emit_phase_a(
     );
 
     // Emit any already-confirmed `series:*` sets right away before pixel analysis finishes
-    let confirmed = build_confirmed_dtos(items, cfg);
-    if !confirmed.is_empty() {
+    let (confirmed, warnings) = build_confirmed_dtos_with_warnings(items, cfg, 0);
+    if !confirmed.is_empty() || !warnings.is_empty() {
         let _ = app.emit(
             "series-updated",
             SeriesUpdatedEvent {
@@ -569,27 +671,45 @@ fn emit_phase_a(
                 cluster_paths: Vec::new(),
                 series: confirmed,
                 done: false,
+                warnings,
             },
         );
     }
+}
+
+pub(crate) fn deduplicate_confirm_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut unique = Vec::with_capacity(paths.len());
+    for p in paths {
+        if seen.insert(p.clone()) {
+            unique.push(p);
+        }
+    }
+    if unique.len() < 2 {
+        return Err("A confirmed set requires at least 2 distinct photos.".to_string());
+    }
+    Ok(unique)
 }
 
 #[tauri::command]
 pub async fn confirm_series(
     kind: SeriesKind,
     paths: Vec<String>,
+    expected_source_generation: Option<u64>,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<SeriesTagMutationResult, String> {
     let Some(kind_seg) = kind.tag_segment() else {
         return Err("Similar series are not stored as sidecar tags.".to_string());
     };
-    if paths.len() < 2 {
-        return Err("A confirmed set requires at least 2 photos.".to_string());
-    }
+    let paths = deduplicate_confirm_paths(paths)?;
 
-    // Derive deterministic ID from earliest capture timestamp + body hash in active session (fallback: current time)
-    let (first_t_ms, first_body_hash) = state
+    let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let kind_prefix = format!("series:{kind_seg}:");
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Derive deterministic ID from earliest capture timestamp + member paths (fallback: current time)
+    let first_t_ms = state
         .series
         .active
         .lock()
@@ -597,40 +717,65 @@ pub async fn confirm_series(
         .and_then(|g| {
             let sess = g.as_ref()?;
             let set: HashSet<&str> = paths.iter().map(String::as_str).collect();
+            for it in &sess.items {
+                if set.contains(it.primary_path.as_str()) {
+                    for existing_tag in &it.confirmed_tags {
+                        if existing_tag.starts_with(&kind_prefix) {
+                            warnings.push(format!(
+                                "Replaced existing {kind_seg} tag on {}: {existing_tag}",
+                                it.primary_path
+                            ));
+                        }
+                    }
+                }
+            }
             sess.items
                 .iter()
                 .filter(|it| set.contains(it.primary_path.as_str()))
-                .min_by_key(|it| it.cap.t_ms)
-                .map(|it| (it.cap.t_ms, it.cap.body_hash))
+                .map(|it| it.cap.t_ms)
+                .min()
         })
         .unwrap_or_else(|| {
-            let now = std::time::SystemTime::now()
+            std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            (now, super::capture::fnv1a_64(paths[0].as_bytes()))
+                .unwrap_or(0)
         });
 
     let tag = format!(
         "series:{kind_seg}:{}",
-        format_series_tag_id(first_t_ms, first_body_hash)
+        format_series_tag_id_v2(kind_seg, first_t_ms, &path_refs)
     );
-    let tag_for_write = tag.clone();
-    let updated = crate::mutate_sidecars_inner(paths, &state, move |meta| {
-        let _ = set_series_tag(meta, &tag_for_write);
-    })
-    .await?;
+    warnings.retain(|w| !w.ends_with(&tag));
 
-    state.series.sync_confirmed_tags(&app, &updated);
-    Ok(tag)
+    let tag_for_write = tag.clone();
+    let batch =
+        crate::mutate_sidecars_inner(paths, expected_source_generation, &state, move |meta| {
+            let _ = set_series_tag(meta, &tag_for_write);
+        })
+        .await?;
+
+    let succeeded_paths: Vec<String> = batch.succeeded.iter().map(|(p, _)| p.clone()).collect();
+    state.series.sync_confirmed_tags(&app, &batch.succeeded);
+    if succeeded_paths.is_empty() && !batch.errors.is_empty() {
+        return Err(batch.errors.join("; "));
+    }
+    Ok(SeriesTagMutationResult {
+        tag,
+        succeeded_paths,
+        failed_paths: batch.failed,
+        warnings,
+        errors: batch.errors,
+    })
 }
 
 #[tauri::command]
 pub async fn dissolve_series(
     tag: String,
+    expected_source_generation: Option<u64>,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<SeriesTagMutationResult, String> {
     if parse_series_tag(&tag).is_none() {
         return Err(format!("Invalid series tag: {tag}"));
     }
@@ -668,17 +813,38 @@ pub async fn dissolve_series(
     }
 
     if member_paths.is_empty() {
-        return Ok(());
+        return Ok(SeriesTagMutationResult {
+            tag,
+            succeeded_paths: Vec::new(),
+            failed_paths: Vec::new(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+        });
     }
 
     let tag_clone = tag.clone();
-    let updated = crate::mutate_sidecars_inner(member_paths, &state, move |meta| {
-        remove_series_tag(meta, &tag_clone);
-    })
+    let batch = crate::mutate_sidecars_inner(
+        member_paths,
+        expected_source_generation,
+        &state,
+        move |meta| {
+            remove_series_tag(meta, &tag_clone);
+        },
+    )
     .await?;
 
-    state.series.sync_confirmed_tags(&app, &updated);
-    Ok(())
+    let succeeded_paths: Vec<String> = batch.succeeded.iter().map(|(p, _)| p.clone()).collect();
+    state.series.sync_confirmed_tags(&app, &batch.succeeded);
+    if succeeded_paths.is_empty() && !batch.errors.is_empty() {
+        return Err(batch.errors.join("; "));
+    }
+    Ok(SeriesTagMutationResult {
+        tag,
+        succeeded_paths,
+        failed_paths: batch.failed,
+        warnings: Vec::new(),
+        errors: batch.errors,
+    })
 }
 
 #[tauri::command]
@@ -714,32 +880,30 @@ pub fn refresh_confirmed_series(app: AppHandle, state: State<'_, AppState>) -> R
 pub fn split_series_at(
     left_path: String,
     right_path: String,
+    expected_generation: Option<u64>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    if left_path.is_empty() || right_path.is_empty() || left_path == right_path {
-        return Err("Invalid split boundary.".to_string());
-    }
+    let series_enabled = state
+        .settings
+        .lock()
+        .map(|s| s.series_enabled)
+        .unwrap_or(true);
     let cfg = state.series.current_config();
     let payload = {
-        let Ok(mut guard) = state.series.active.lock() else {
-            return Ok(());
-        };
-        let Some(sess) = guard.as_mut() else {
-            return Ok(());
-        };
-        sess.forced_merges
-            .remove(&(left_path.clone(), right_path.clone()));
-        sess.forced_merges
-            .remove(&(right_path.clone(), left_path.clone()));
-        sess.forced_splits.insert((left_path, right_path));
-        SeriesUpdatedEvent {
-            generation: sess.generation,
-            replace_all: true,
-            cluster_paths: Vec::new(),
-            series: build_all_session_dtos(sess, &cfg),
-            done: sess.completed,
-        }
+        let mut guard = state
+            .series
+            .active
+            .lock()
+            .map_err(|_| "stale_session: Series session lock poisoned.".to_string())?;
+        validate_and_apply_split(
+            series_enabled,
+            guard.as_mut(),
+            expected_generation,
+            &left_path,
+            &right_path,
+            &cfg,
+        )?
     };
     let _ = app.emit("series-updated", payload);
     Ok(())
@@ -750,32 +914,30 @@ pub fn split_series_at(
 pub fn merge_series_pair(
     left_path: String,
     right_path: String,
+    expected_generation: Option<u64>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    if left_path.is_empty() || right_path.is_empty() || left_path == right_path {
-        return Err("Invalid merge boundary.".to_string());
-    }
+    let series_enabled = state
+        .settings
+        .lock()
+        .map(|s| s.series_enabled)
+        .unwrap_or(true);
     let cfg = state.series.current_config();
     let payload = {
-        let Ok(mut guard) = state.series.active.lock() else {
-            return Ok(());
-        };
-        let Some(sess) = guard.as_mut() else {
-            return Ok(());
-        };
-        sess.forced_splits
-            .remove(&(left_path.clone(), right_path.clone()));
-        sess.forced_splits
-            .remove(&(right_path.clone(), left_path.clone()));
-        sess.forced_merges.insert((left_path, right_path));
-        SeriesUpdatedEvent {
-            generation: sess.generation,
-            replace_all: true,
-            cluster_paths: Vec::new(),
-            series: build_all_session_dtos(sess, &cfg),
-            done: sess.completed,
-        }
+        let mut guard = state
+            .series
+            .active
+            .lock()
+            .map_err(|_| "stale_session: Series session lock poisoned.".to_string())?;
+        validate_and_apply_merge(
+            series_enabled,
+            guard.as_mut(),
+            expected_generation,
+            &left_path,
+            &right_path,
+            &cfg,
+        )?
     };
     let _ = app.emit("series-updated", payload);
     Ok(())

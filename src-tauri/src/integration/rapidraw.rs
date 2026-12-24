@@ -2,8 +2,13 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 const FLATPAK_APP_ID: &str = "io.github.CyberTimon.RapidRAW";
+#[cfg(target_os = "linux")]
+const FLATPAK_DETECT_TIMEOUT: Duration = Duration::from_secs(2);
+const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -32,13 +37,47 @@ fn binary_in_path(name: &str) -> Option<String> {
     None
 }
 
-fn has_flatpak_rapidraw() -> bool {
-    Command::new("flatpak")
-        .args(["info", FLATPAK_APP_ID])
+/// Runs `cmd` with null stdio and bounded `timeout`, returning `true` only if the process
+/// exits cleanly with a zero status before `timeout` elapses. On timeout (or wait error),
+/// the child process is killed and reaped so no zombie processes remain.
+pub(crate) fn run_command_success_with_timeout(mut cmd: Command, timeout: Duration) -> bool {
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(COMMAND_POLL_INTERVAL));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_flatpak_rapidraw() -> bool {
+    let mut cmd = Command::new("flatpak");
+    cmd.args(["info", FLATPAK_APP_ID]);
+    run_command_success_with_timeout(cmd, FLATPAK_DETECT_TIMEOUT)
 }
 
 /// Splits a custom command line supporting quoted segments (`"..."` / `'...'`).
@@ -217,6 +256,49 @@ mod tests {
         assert_eq!(
             flatpak,
             vec!["flatpak", "run", "io.github.CyberTimon.RapidRAW"]
+        );
+    }
+
+    #[test]
+    fn run_command_success_with_timeout_bounds_hanging_commands_and_accepts_fast_success() {
+        #[cfg(unix)]
+        let (fast_ok, fast_fail, hang_cmd) = {
+            let ok = Command::new("true");
+            let fail = Command::new("false");
+            let mut hang = Command::new("sleep");
+            hang.arg("10");
+            (ok, fail, hang)
+        };
+        #[cfg(windows)]
+        let (fast_ok, fast_fail, hang_cmd) = {
+            let mut ok = Command::new("cmd");
+            ok.args(["/C", "exit", "0"]);
+            let mut fail = Command::new("cmd");
+            fail.args(["/C", "exit", "1"]);
+            let mut hang = Command::new("ping");
+            hang.args(["127.0.0.1", "-n", "11"]);
+            (ok, fail, hang)
+        };
+
+        assert!(
+            run_command_success_with_timeout(fast_ok, Duration::from_secs(2)),
+            "fast succeeding command should return true"
+        );
+        assert!(
+            !run_command_success_with_timeout(fast_fail, Duration::from_secs(2)),
+            "fast failing command should return false"
+        );
+
+        let started = Instant::now();
+        let timed_out_ok = run_command_success_with_timeout(hang_cmd, Duration::from_millis(100));
+        let elapsed = started.elapsed();
+        assert!(
+            !timed_out_ok,
+            "hanging command must time out and return false"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "hanging command should terminate well under 1s, took {elapsed:?}"
         );
     }
 }

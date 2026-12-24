@@ -1,12 +1,13 @@
 [package]
 name = "rapidselect"
-version = "0.3.1"
+version = "0.4.0"
 description = "Fast folder-based image selector and culling companion for RapidRAW"
 authors = ["rapidselect contributors"]
 license = "AGPL-3.0-only"
 repository = "https://github.com/sebastian-xyz/rapidselect"
 homepage = "https://github.com/sebastian-xyz/rapidselect"
 edition = "2024"
+rust-version = "1.92"
 
 [lib]
 name = "rapidselect_lib"

@@ -178,24 +178,33 @@ def load_npm_lock(lock_path: Path) -> tuple[dict[str, str], list[tuple[str, str]
     return top_level, sorted(all_pkgs), sorted(set(deprecated))
 
 
-def fetch_npm_times(name: str) -> dict[str, str]:
+def fetch_npm_times(name: str) -> tuple[dict[str, str], str | None]:
     encoded = urllib.parse.quote(name, safe="")
+    http_err: str | None = None
     try:
         data = http_json(f"https://registry.npmjs.org/{encoded}", timeout=20)
-        return data.get("time", {}) if isinstance(data, dict) else {}
-    except Exception:
-        # Fallback to npm CLI if proxy/auth config is in ~/.npmrc
-        try:
-            out = subprocess.check_output(
-                ["npm", "view", name, "time", "--json"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=20,
-            )
-            parsed = json.loads(out)
-            return parsed if isinstance(parsed, dict) else {}
-        except Exception:
-            return {}
+        if isinstance(data, dict) and isinstance(data.get("time"), dict) and data["time"]:
+            return data["time"], None
+        http_err = "registry response missing non-empty 'time' object"
+    except Exception as exc:
+        http_err = str(exc)
+
+    # Fallback to npm CLI if proxy/auth config is in ~/.npmrc
+    try:
+        out = subprocess.check_output(
+            ["npm", "view", name, "time", "--json"],
+            text=True,
+            stderr=subprocess.PIPE,
+            timeout=20,
+        )
+        parsed = json.loads(out)
+        if isinstance(parsed, dict) and parsed:
+            return parsed, None
+        cli_err = "npm view returned non-dict or empty 'time' payload"
+    except Exception as exc:
+        cli_err = str(exc)
+
+    return {}, f"npm registry lookup failed for {name}: {http_err}; npm fallback: {cli_err}"
 
 
 def analyze_version_series(
@@ -300,10 +309,10 @@ def check_npm_direct(
     top_locked: dict[str, str],
     cutoff: dt.datetime,
     cooldown_days: int,
-) -> list[dict[str, Any]]:
-    def worker(name: str) -> dict[str, Any]:
+) -> tuple[list[dict[str, Any]], list[str]]:
+    def worker(name: str) -> tuple[dict[str, Any], str | None]:
         locked = top_locked.get(name, "?")
-        times = fetch_npm_times(name)
+        times, err = fetch_npm_times(name)
         entries: list[tuple[str, dt.datetime, bool]] = []
         for ver, ts in times.items():
             if ver in ("created", "modified"):
@@ -311,18 +320,26 @@ def check_npm_direct(
             parsed = parse_iso_utc(ts)
             if parsed is not None:
                 entries.append((ver, parsed, False))
-        return analyze_version_series(
+        row = analyze_version_series(
             name, locked, entries, cutoff, cooldown_days, cargo_semver=False
         )
+        if err:
+            row["fetchError"] = err
+        return row, err
 
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-        results = list(pool.map(worker, direct_names))
-    return sorted(results, key=lambda r: r["name"])
+        for row, err in pool.map(worker, direct_names):
+            results.append(row)
+            if err:
+                errors.append(err)
+    return sorted(results, key=lambda r: r["name"]), sorted(errors)
 
 
 def check_npm_transitive_age(
     all_npm: list[tuple[str, str]], direct_names: set[str], cutoff: dt.datetime
-) -> list[dict[str, str]]:
+) -> tuple[list[dict[str, str]], list[str]]:
     targets = [
         (n, v)
         for n, v in all_npm
@@ -330,18 +347,26 @@ def check_npm_transitive_age(
         and not any(n.startswith(p) for p in SKIP_NPM_PLATFORM_PREFIXES)
     ]
 
-    def worker(item: tuple[str, str]) -> dict[str, str] | None:
+    def worker(item: tuple[str, str]) -> tuple[dict[str, str] | None, str | None]:
         name, ver = item
-        times = fetch_npm_times(name)
+        times, err = fetch_npm_times(name)
+        if err:
+            return None, err
         ts = times.get(ver)
         parsed = parse_iso_utc(ts) if ts else None
         if parsed and parsed > cutoff:
-            return {"name": name, "version": ver, "published": parsed.strftime("%Y-%m-%d")}
-        return None
+            return {"name": name, "version": ver, "published": parsed.strftime("%Y-%m-%d")}, None
+        return None, None
 
+    hits: list[dict[str, str]] = []
+    errors: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-        hits = [r for r in pool.map(worker, targets) if r is not None]
-    return sorted(hits, key=lambda x: (x["name"], x["version"]))
+        for hit, err in pool.map(worker, targets):
+            if hit is not None:
+                hits.append(hit)
+            if err is not None:
+                errors.append(err)
+    return sorted(hits, key=lambda x: (x["name"], x["version"])), sorted(set(errors))
 
 
 def select_locked_for_spec(locked_vers: list[str], spec: str) -> str:
@@ -373,30 +398,44 @@ def check_cargo_direct(
     cargo_lock: list[tuple[str, str]],
     cutoff: dt.datetime,
     cooldown_days: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     lock_map: dict[str, list[str]] = {}
     for n, v in cargo_lock:
         lock_map.setdefault(n, []).append(v)
 
-    def worker(item: tuple[str, str]) -> dict[str, Any]:
+    def worker(item: tuple[str, str]) -> tuple[dict[str, Any], str | None]:
         name, spec = item
         locked = select_locked_for_spec(lock_map.get(name, []), spec)
         entries: list[tuple[str, dt.datetime, bool]] = []
+        err: str | None = None
         try:
             info = http_json(f"https://crates.io/api/v1/crates/{name}", timeout=20)
-            for vo in info.get("versions", []):
-                parsed = parse_iso_utc(vo.get("created_at", ""))
-                if parsed is not None:
-                    entries.append((str(vo["num"]), parsed, bool(vo.get("yanked", False))))
-        except Exception:
-            pass
-        return analyze_version_series(
+            if not isinstance(info, dict) or not isinstance(info.get("versions"), list):
+                err = f"crates.io lookup failed for {name}: response missing 'versions' list"
+            else:
+                for vo in info["versions"]:
+                    if not isinstance(vo, dict) or "num" not in vo:
+                        continue
+                    parsed = parse_iso_utc(vo.get("created_at", ""))
+                    if parsed is not None:
+                        entries.append((str(vo["num"]), parsed, bool(vo.get("yanked", False))))
+        except Exception as exc:
+            err = f"crates.io lookup failed for {name}: {exc}"
+        row = analyze_version_series(
             name, locked, entries, cutoff, cooldown_days, cargo_semver=True
         )
+        if err:
+            row["fetchError"] = err
+        return row, err
 
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(worker, sorted(direct_deps.items())))
-    return sorted(results, key=lambda r: r["name"])
+        for row, err in pool.map(worker, sorted(direct_deps.items())):
+            results.append(row)
+            if err:
+                errors.append(err)
+    return sorted(results, key=lambda r: r["name"]), sorted(errors)
 
 
 def check_cargo_yanks(cargo_lock: list[tuple[str, str]]) -> tuple[list[dict[str, str]], list[str]]:
@@ -422,7 +461,9 @@ def check_cargo_yanks(cargo_lock: list[tuple[str, str]]) -> tuple[list[dict[str,
                 if v in vers:
                     status_map[v] = bool(obj.get("yanked", False))
             for v in vers:
-                if status_map.get(v):
+                if v not in status_map:
+                    errs.append(f"{name}@{v}: version missing from crates.io sparse index")
+                elif status_map[v]:
                     yanked_hits.append({"name": name, "version": v})
         except Exception as exc:
             errs.append(f"{name}: {exc}")
@@ -435,11 +476,13 @@ def check_cargo_yanks(cargo_lock: list[tuple[str, str]]) -> tuple[list[dict[str,
             all_yanked.extend(yh)
             all_errs.extend(errs)
     all_yanked.sort(key=lambda x: (x["name"], x["version"]))
+    all_errs.sort()
     return all_yanked, all_errs
 
 
-def query_osv(ecosystem: str, pkgs: list[tuple[str, str]]) -> list[dict[str, Any]]:
+def query_osv(ecosystem: str, pkgs: list[tuple[str, str]]) -> tuple[list[dict[str, Any]], list[str]]:
     hits: list[tuple[str, str, str]] = []
+    errors: list[str] = []
     for i in range(0, len(pkgs), 200):
         chunk = pkgs[i : i + 200]
         queries = [
@@ -447,10 +490,26 @@ def query_osv(ecosystem: str, pkgs: list[tuple[str, str]]) -> list[dict[str, Any
         ]
         try:
             resp = http_json("https://api.osv.dev/v1/querybatch", body={"queries": queries}, timeout=25)
-        except Exception:
+        except Exception as exc:
+            errors.append(f"OSV querybatch failed for {ecosystem} (batch {i // 200 + 1}): {exc}")
             continue
-        for (n, v), res in zip(chunk, resp.get("results", [])):
+        if not isinstance(resp, dict) or not isinstance(resp.get("results"), list):
+            errors.append(f"OSV querybatch returned invalid payload for {ecosystem} (batch {i // 200 + 1})")
+            continue
+        results = resp["results"]
+        if len(results) != len(chunk):
+            errors.append(
+                f"OSV querybatch result count mismatch for {ecosystem} "
+                f"(expected {len(chunk)}, got {len(results)})"
+            )
+            continue
+        for (n, v), res in zip(chunk, results):
+            if not isinstance(res, dict):
+                errors.append(f"OSV querybatch returned non-object result for {ecosystem} {n}@{v}")
+                continue
             for vuln in res.get("vulns", []):
+                if not isinstance(vuln, dict):
+                    continue
                 vid = vuln.get("id")
                 if vid:
                     hits.append((n, v, str(vid)))
@@ -459,20 +518,25 @@ def query_osv(ecosystem: str, pkgs: list[tuple[str, str]]) -> list[dict[str, Any
     unique_ids = sorted({vid for _, _, vid in hits})
     details: dict[str, dict[str, Any]] = {}
 
-    def fetch_detail(vid: str) -> tuple[str, dict[str, Any]]:
+    def fetch_detail(vid: str) -> tuple[str, dict[str, Any], str | None]:
         try:
-            return vid, http_json(f"https://api.osv.dev/v1/vulns/{vid}", timeout=15)
-        except Exception:
-            return vid, {}
+            det = http_json(f"https://api.osv.dev/v1/vulns/{vid}", timeout=15)
+            if not isinstance(det, dict):
+                return vid, {}, f"OSV detail lookup returned non-object payload for {vid}"
+            return vid, det, None
+        except Exception as exc:
+            return vid, {}, f"OSV detail lookup failed for {vid}: {exc}"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-        for vid, det in pool.map(fetch_detail, unique_ids):
+        for vid, det, err in pool.map(fetch_detail, unique_ids):
             details[vid] = det
+            if err:
+                errors.append(err)
 
     out: list[dict[str, Any]] = []
     for name, ver, vid in sorted(set(hits)):
         det = details.get(vid, {})
-        summary = str(det.get("summary") or det.get("details", "").splitlines()[0] if det.get("details") else "")
+        summary = str(det.get("summary") or (det.get("details", "").splitlines()[0] if det.get("details") else ""))
         published = str(det.get("published", ""))[:10]
         fixed_versions: list[str] = []
         for aff in det.get("affected", []):
@@ -482,7 +546,13 @@ def query_osv(ecosystem: str, pkgs: list[tuple[str, str]]) -> list[dict[str, Any
                     for ev in rng.get("events", []):
                         if "fixed" in ev:
                             fixed_versions.append(str(ev["fixed"]))
-        is_unmaintained = "unmaintained" in summary.lower()
+        raw_severity = ""
+        db_spec = det.get("database_specific")
+        if isinstance(db_spec, dict) and db_spec.get("severity"):
+            raw_severity = str(db_spec["severity"]).lower()
+        is_unmaintained = ("unmaintained" in summary.lower()) and (
+            raw_severity not in ("low", "moderate", "medium", "high", "critical")
+        )
         out.append(
             {
                 "ecosystem": ecosystem,
@@ -490,12 +560,13 @@ def query_osv(ecosystem: str, pkgs: list[tuple[str, str]]) -> list[dict[str, Any
                 "version": ver,
                 "id": vid,
                 "published": published,
+                "severity": raw_severity or "unspecified",
                 "summary": summary,
                 "fixed": sorted(set(fixed_versions)),
                 "informational": is_unmaintained,
             }
         )
-    return out
+    return out, sorted(errors)
 
 
 def check_tauri_parity(
@@ -522,7 +593,20 @@ def check_tauri_parity(
     return mismatches
 
 
-def run_npm_audit() -> tuple[int, int]:
+def run_npm_audit() -> dict[str, Any]:
+    def fail_result(reason: str) -> dict[str, Any]:
+        return {
+            "total": -1,
+            "low": -1,
+            "moderate": -1,
+            "high": -1,
+            "critical": -1,
+            "info": -1,
+            "policyRelevant": -1,
+            "highOrCritical": -1,
+            "error": reason,
+        }
+
     try:
         proc = subprocess.run(
             ["npm", "audit", "--json"],
@@ -530,13 +614,125 @@ def run_npm_audit() -> tuple[int, int]:
             text=True,
             timeout=30,
         )
-        data = json.loads(proc.stdout) if proc.stdout.strip() else {}
-        meta = data.get("metadata", {}).get("vulnerabilities", {})
-        total = int(meta.get("total", 0))
-        high_crit = int(meta.get("high", 0)) + int(meta.get("critical", 0))
-        return total, high_crit
-    except Exception:
-        return -1, -1
+        raw_out = proc.stdout.strip()
+        if not raw_out:
+            stderr_msg = proc.stderr.strip()
+            detail = f": {stderr_msg}" if stderr_msg else ""
+            return fail_result(f"npm audit produced empty output (exit code {proc.returncode}){detail}")
+
+        data = json.loads(raw_out)
+        if not isinstance(data, dict):
+            return fail_result("npm audit returned non-object JSON payload")
+
+        if data.get("error"):
+            err_obj = data["error"]
+            if isinstance(err_obj, dict):
+                summary = err_obj.get("summary") or err_obj.get("code") or str(err_obj)
+            else:
+                summary = str(err_obj)
+            return fail_result(f"npm audit error: {summary}")
+
+        meta = data.get("metadata")
+        vulns = meta.get("vulnerabilities") if isinstance(meta, dict) else None
+        if not isinstance(vulns, dict):
+            return fail_result(
+                f"npm audit JSON missing metadata.vulnerabilities (exit code {proc.returncode})"
+            )
+
+        low = int(vulns.get("low", 0))
+        moderate = int(vulns.get("moderate", 0))
+        high = int(vulns.get("high", 0))
+        critical = int(vulns.get("critical", 0))
+        info = int(vulns.get("info", 0))
+        policy_relevant = low + moderate + high + critical
+        total = int(vulns.get("total", policy_relevant + info))
+        high_crit = high + critical
+
+        if proc.returncode != 0 and total == 0 and policy_relevant == 0:
+            return fail_result(
+                f"npm audit exited with code {proc.returncode} without vulnerability details"
+            )
+
+        return {
+            "total": total,
+            "low": low,
+            "moderate": moderate,
+            "high": high,
+            "critical": critical,
+            "info": info,
+            "policyRelevant": policy_relevant,
+            "highOrCritical": high_crit,
+            "error": None,
+        }
+    except Exception as exc:
+        return fail_result(f"npm audit execution failed: {exc}")
+
+
+def evaluate_strict_failures(report: dict[str, Any]) -> list[str]:
+    """Return a list of all fail-closed policy/error reasons for --strict mode."""
+    failures: list[str] = []
+
+    errors = report.get("errors", {})
+    if isinstance(errors, dict):
+        for category, items in errors.items():
+            if isinstance(items, list) and items:
+                failures.append(f"{category}: {len(items)} check error(s) (e.g. {items[0]})")
+            elif isinstance(items, str) and items:
+                failures.append(f"{category}: {items}")
+
+    sec = report.get("security", {})
+    npm_err = sec.get("npmAuditError")
+    npm_total = int(sec.get("npmAuditTotal", 0))
+    npm_low = int(sec.get("npmAuditLow", 0))
+    npm_mod = int(sec.get("npmAuditModerate", 0))
+    npm_high = int(sec.get("npmAuditHigh", 0))
+    npm_crit = int(sec.get("npmAuditCritical", 0))
+    npm_policy = int(
+        sec.get(
+            "npmAuditPolicyRelevant",
+            -1 if npm_total < 0 else (npm_low + npm_mod + npm_high + npm_crit),
+        )
+    )
+
+    if npm_err:
+        failures.append(f"npm audit failed: {npm_err}")
+    elif npm_total < 0 or npm_policy < 0:
+        failures.append("npm audit returned invalid/error count (-1)")
+    elif npm_policy > 0 or npm_low > 0 or npm_mod > 0 or npm_high > 0 or npm_crit > 0:
+        failures.append(
+            f"npm audit found {max(npm_policy, npm_low + npm_mod + npm_high + npm_crit)} "
+            f"policy-relevant vulnerabilities "
+            f"(critical={npm_crit}, high={npm_high}, moderate={npm_mod}, low={npm_low})"
+        )
+
+    osv_npm = sec.get("osvNpm", [])
+    if osv_npm:
+        failures.append(f"OSV.dev reported {len(osv_npm)} npm advisory(ies)")
+
+    osv_cargo = sec.get("osvCargo", [])
+    osv_cargo_actionable = [a for a in osv_cargo if not a.get("informational", False)]
+    if osv_cargo_actionable:
+        failures.append(f"OSV.dev reported {len(osv_cargo_actionable)} Cargo advisory(ies)")
+
+    npm_direct = report.get("npmDirect", [])
+    cargo_direct = report.get("cargoDirect", [])
+    npm_trans = report.get("npmTransitiveTooNew", [])
+    if any(r.get("lockedTooNew") for r in npm_direct):
+        failures.append("Direct npm dependency violates cooldown window")
+    if any(r.get("lockedTooNew") for r in cargo_direct):
+        failures.append("Direct Cargo crate violates cooldown window")
+    if npm_trans:
+        failures.append(f"{len(npm_trans)} transitive npm package(s) violate cooldown window")
+
+    mismatches = report.get("tauriParityMismatches", [])
+    if mismatches:
+        failures.append(f"{len(mismatches)} Tauri Rust/JS parity mismatch(es)")
+
+    cargo_yanked = report.get("cargoYanked", [])
+    if cargo_yanked or any(r.get("lockedYanked") for r in cargo_direct):
+        failures.append("Yanked Cargo crate detected in Cargo.lock")
+
+    return failures
 
 
 def print_table(
@@ -668,11 +864,18 @@ def main() -> int:
         )
         print(c.dim("Querying npm registry, crates.io, sparse index, and OSV.dev..."))
 
-    npm_direct_report = check_npm_direct(direct_npm, top_npm, cutoff, args.cooldown_days)
-    cargo_direct_report = check_cargo_direct(direct_cargo, cargo_lock, cutoff, args.cooldown_days)
-    npm_transitive_too_new = (
-        check_npm_transitive_age(all_npm, set(direct_npm), cutoff) if args.all_npm else []
+    npm_direct_report, npm_direct_errors = check_npm_direct(
+        direct_npm, top_npm, cutoff, args.cooldown_days
     )
+    cargo_direct_report, cargo_direct_errors = check_cargo_direct(
+        direct_cargo, cargo_lock, cutoff, args.cooldown_days
+    )
+    npm_transitive_too_new: list[dict[str, str]] = []
+    npm_transitive_errors: list[str] = []
+    if args.all_npm:
+        npm_transitive_too_new, npm_transitive_errors = check_npm_transitive_age(
+            all_npm, set(direct_npm), cutoff
+        )
     tauri_mismatches = check_tauri_parity(top_npm, cargo_lock)
 
     cargo_yanked: list[dict[str, str]] = []
@@ -681,12 +884,24 @@ def main() -> int:
         cargo_yanked, yank_errors = check_cargo_yanks(cargo_lock)
 
     osv_npm: list[dict[str, Any]] = []
+    osv_npm_errors: list[str] = []
     osv_cargo: list[dict[str, Any]] = []
-    npm_audit_total, npm_audit_high = (0, 0)
+    osv_cargo_errors: list[str] = []
+    npm_audit: dict[str, Any] = {
+        "total": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 0,
+        "info": 0,
+        "policyRelevant": 0,
+        "highOrCritical": 0,
+        "error": None,
+    }
     if not args.skip_osv:
-        osv_npm = query_osv("npm", all_npm)
-        osv_cargo = query_osv("crates.io", cargo_lock)
-        npm_audit_total, npm_audit_high = run_npm_audit()
+        osv_npm, osv_npm_errors = query_osv("npm", all_npm)
+        osv_cargo, osv_cargo_errors = query_osv("crates.io", cargo_lock)
+        npm_audit = run_npm_audit()
 
     report = {
         "checkedAt": now.isoformat(),
@@ -701,10 +916,25 @@ def main() -> int:
         "cargoYanked": cargo_yanked,
         "tauriParityMismatches": tauri_mismatches,
         "security": {
-            "npmAuditTotal": npm_audit_total,
-            "npmAuditHighOrCritical": npm_audit_high,
+            "npmAuditTotal": npm_audit["total"],
+            "npmAuditLow": npm_audit["low"],
+            "npmAuditModerate": npm_audit["moderate"],
+            "npmAuditHigh": npm_audit["high"],
+            "npmAuditCritical": npm_audit["critical"],
+            "npmAuditPolicyRelevant": npm_audit["policyRelevant"],
+            "npmAuditHighOrCritical": npm_audit["highOrCritical"],
+            "npmAuditError": npm_audit["error"],
             "osvNpm": osv_npm,
             "osvCargo": osv_cargo,
+        },
+        "errors": {
+            "npmDirect": npm_direct_errors,
+            "npmTransitive": npm_transitive_errors,
+            "cargoDirect": cargo_direct_errors,
+            "cargoYanks": yank_errors,
+            "osvNpm": osv_npm_errors,
+            "osvCargo": osv_cargo_errors,
+            "npmAudit": [npm_audit["error"]] if npm_audit["error"] else [],
         },
     }
 
@@ -713,13 +943,22 @@ def main() -> int:
     else:
         sec = 1
         print_table(c, f"{sec}. Direct npm Dependencies ({len(npm_direct_report)})", npm_direct_report)
+        if npm_direct_errors:
+            print(f"  {c.red('ERROR:')} {len(npm_direct_errors)} npm registry lookup error(s); e.g. {npm_direct_errors[0]}")
         sec += 1
         print_table(c, f"{sec}. Direct Cargo Crates ({len(cargo_direct_report)})", cargo_direct_report)
+        if cargo_direct_errors:
+            print(f"  {c.red('ERROR:')} {len(cargo_direct_errors)} crates.io lookup error(s); e.g. {cargo_direct_errors[0]}")
 
         if args.all_npm:
             sec += 1
             print(f"\n{c.bold(f'{sec}. Transitive npm Cooldown Check')}")
-            if npm_transitive_too_new:
+            if npm_transitive_errors:
+                print(
+                    f"  {c.red('ERROR:')} {len(npm_transitive_errors)} transitive npm lookup error(s); "
+                    f"e.g. {npm_transitive_errors[0]}"
+                )
+            elif npm_transitive_too_new:
                 for item in npm_transitive_too_new:
                     print(
                         f"  {c.red('TOO NEW:')} {item['name']}@{item['version']} "
@@ -745,29 +984,38 @@ def main() -> int:
             if cargo_yanked:
                 for y in cargo_yanked:
                     print(f"  {c.yellow('YANKED (Cargo):')} {y['name']}@{y['version']}")
-            else:
+            if yank_errors:
+                print(
+                    f"  {c.red('ERROR:')} {len(yank_errors)} crates.io sparse-index lookup error(s); "
+                    f"e.g. {yank_errors[0]}"
+                )
+            elif not cargo_yanked:
                 print(f"  {c.green('OK:')} 0 yanked crates in Cargo.lock.")
             if npm_deprecated:
                 for n, v, msg in npm_deprecated:
                     print(f"  {c.yellow('DEPRECATED (npm):')} {n}@{v} — {msg}")
             else:
                 print(f"  {c.green('OK:')} 0 deprecated npm packages in package-lock.json.")
-            if yank_errors:
-                print(c.dim(f"  ({len(yank_errors)} index lookup errors; e.g. {yank_errors[0]})"))
 
         if not args.skip_osv:
             sec += 1
             print(f"\n{c.bold(f'{sec}. Security Advisories (OSV.dev + npm audit — exempt from {args.cooldown_days}d cooldown)')}")
-            if npm_audit_total == 0:
+            if npm_audit["error"] or npm_audit["total"] < 0 or npm_audit["policyRelevant"] < 0:
+                print(f"  {c.red('ERROR:')} npm audit failed: {npm_audit['error'] or 'unparseable output'}")
+            elif npm_audit["policyRelevant"] == 0:
                 print(f"  {c.green('OK:')} npm audit found 0 vulnerabilities.")
-            elif npm_audit_total > 0:
-                print(
-                    f"  {c.red('ALERT:')} npm audit found {npm_audit_total} vulnerabilities "
-                    f"({npm_audit_high} high/critical)."
-                )
             else:
-                print(c.yellow("  Notice: npm audit could not be parsed."))
+                print(
+                    f"  {c.red('ALERT:')} npm audit found {npm_audit['policyRelevant']} vulnerabilities "
+                    f"(critical: {npm_audit['critical']}, high: {npm_audit['high']}, "
+                    f"moderate: {npm_audit['moderate']}, low: {npm_audit['low']})."
+                )
 
+            if osv_npm_errors:
+                print(
+                    f"  {c.red('ERROR:')} OSV.dev npm query failed ({len(osv_npm_errors)} error(s); "
+                    f"e.g. {osv_npm_errors[0]})"
+                )
             if osv_npm:
                 for a in osv_npm:
                     fix_s = f" -> fix: {', '.join(a['fixed'])}" if a["fixed"] else ""
@@ -775,9 +1023,14 @@ def main() -> int:
                         f"  {c.red('OSV (npm):')} {a['name']}@{a['version']} [{a['id']}, {a['published']}] "
                         f"{a['summary']}{fix_s}"
                     )
-            else:
+            elif not osv_npm_errors:
                 print(f"  {c.green('OK:')} OSV.dev found 0 advisories across {len(all_npm)} npm packages.")
 
+            if osv_cargo_errors:
+                print(
+                    f"  {c.red('ERROR:')} OSV.dev Cargo query failed ({len(osv_cargo_errors)} error(s); "
+                    f"e.g. {osv_cargo_errors[0]})"
+                )
             if osv_cargo:
                 for a in osv_cargo:
                     label = c.yellow("INFO (Cargo):") if a["informational"] else c.red("OSV (Cargo):")
@@ -786,7 +1039,7 @@ def main() -> int:
                         f"  {label} {a['name']}@{a['version']} [{a['id']}, {a['published']}] "
                         f"{a['summary']}{fix_s}"
                     )
-            else:
+            elif not osv_cargo_errors:
                 print(f"  {c.green('OK:')} OSV.dev found 0 advisories across {len(cargo_lock)} Cargo crates.")
 
         # Actionable summary
@@ -810,20 +1063,13 @@ def main() -> int:
             f"  {c.dim('Note:')}  Keep tauri / @tauri-apps/api / @tauri-apps/cli on the same major.minor."
         )
 
-    # Exit code determination
-    sec_alerts = (
-        (npm_audit_high > 0)
-        or bool(osv_npm)
-        or any(not a["informational"] for a in osv_cargo)
-    )
-    cooldown_violations = (
-        any(r["lockedTooNew"] for r in npm_direct_report)
-        or any(r["lockedTooNew"] for r in cargo_direct_report)
-        or bool(npm_transitive_too_new)
-    )
-    if args.strict and (
-        sec_alerts or cooldown_violations or bool(tauri_mismatches) or bool(cargo_yanked)
-    ):
+    # Exit code determination (fail-closed under --strict)
+    strict_failures = evaluate_strict_failures(report)
+    if args.strict and strict_failures:
+        if not args.json_out:
+            print(f"\n{c.red('STRICT CHECK FAILED:')}", file=sys.stderr)
+            for reason in strict_failures:
+                print(f"  - {reason}", file=sys.stderr)
         return 1
     return 0
 

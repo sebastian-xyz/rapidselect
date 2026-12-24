@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
 import { Filter, Layers, SlidersHorizontal, Star } from "lucide-react";
 import { useGalleryStore } from "../store/useGalleryStore";
 import { useT } from "../i18n";
@@ -35,8 +35,17 @@ export function AdvancedFilterMenu() {
   const setSeriesFilter = useGalleryStore((s) => s.setSeriesFilter);
   const resetAdvancedFilters = useGalleryStore((s) => s.resetAdvancedFilters);
 
+  const panelId = useId();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  const closeMenu = (restoreFocus: boolean) => {
+    setOpen(false);
+    if (restoreFocus) {
+      triggerRef.current?.focus({ preventScroll: true });
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -45,29 +54,40 @@ export function AdvancedFilterMenu() {
         setOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (open && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu(true);
+    }
+  };
+
+  const handleBlur = (e: FocusEvent<HTMLDivElement>) => {
+    if (open && !rootRef.current?.contains(e.relatedTarget as Node | null)) {
+      setOpen(false);
+    }
+  };
 
   const hasAdvancedFilter =
     minRating > 0 || colorFilter !== null || editedOnly || seriesFilter !== "all";
 
   return (
-    <div ref={rootRef} className="relative">
+    <div ref={rootRef} onKeyDown={handleKeyDown} onBlur={handleBlur} className="relative">
       <button
+        ref={triggerRef}
+        type="button"
         onClick={() => setOpen((o) => !o)}
         title={t("advancedFilterTitle")}
+        aria-label={t("advancedFilterTitle")}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
         className={`relative p-1.5 rounded-md border transition-colors cursor-pointer ${
           hasAdvancedFilter || open
             ? "bg-emerald-500/15 border-emerald-500/60 text-emerald-500"
@@ -81,7 +101,12 @@ export function AdvancedFilterMenu() {
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full mt-1.5 w-64 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-panel)] shadow-2xl p-3 space-y-3 z-50 text-xs">
+        <div
+          id={panelId}
+          role="dialog"
+          aria-label={t("filterHeading")}
+          className="absolute right-0 top-full mt-1.5 w-64 rounded-xl border border-[var(--ui-border)] bg-[var(--ui-panel)] shadow-2xl p-3 space-y-3 z-50 text-xs"
+        >
           <div className="flex items-center justify-between">
             <span className="font-semibold text-[11px] uppercase tracking-wider text-[var(--ui-text-muted)]">
               {t("filterHeading")}
@@ -140,7 +165,10 @@ export function AdvancedFilterMenu() {
               {COLOR_LABELS.map((c) => (
                 <button
                   key={c.id}
+                  type="button"
                   title={t(c.labelKey)}
+                  aria-label={t(c.labelKey)}
+                  aria-pressed={colorFilter === c.id}
                   onClick={() => setColorFilter(colorFilter === c.id ? null : c.id)}
                   className={`w-4 h-4 rounded-full cursor-pointer transition-transform ${c.dotClass} ${
                     colorFilter === c.id

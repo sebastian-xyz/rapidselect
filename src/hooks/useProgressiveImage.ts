@@ -1,9 +1,40 @@
 import { useEffect, useRef, useState } from "react";
 import { mediaUrl } from "../types/gallery";
 
+export type ProgressiveTargetKind = "thumb" | "preview";
+
+/** Builds a composite cache/readiness key separating `thumb` and `preview` for the same path. */
+export function progressiveCacheKey(targetKind: ProgressiveTargetKind, path: string): string {
+  return `${targetKind}::${path}`;
+}
+
+/** Pure readiness check requiring both `(path, targetKind)` to match the loaded key or cache entry. */
+export function isProgressiveImageReady(
+  path: string | null,
+  targetKind: ProgressiveTargetKind,
+  enabled: boolean,
+  loadedKey: string | null,
+  cacheSet?: ReadonlySet<string>,
+): boolean {
+  if (!path || !enabled) return false;
+  const key = progressiveCacheKey(targetKind, path);
+  return loadedKey === key || Boolean(cacheSet?.has(key));
+}
+
+/** Pure error check scoped strictly to the active `(path, targetKind)` pair. */
+export function isProgressiveImageError(
+  path: string | null,
+  targetKind: ProgressiveTargetKind,
+  enabled: boolean,
+  failedKey: string | null,
+): boolean {
+  if (!path || !enabled) return false;
+  return failedKey === progressiveCacheKey(targetKind, path);
+}
+
 interface ProgressiveImageOptions {
   path: string | null;
-  targetKind: "thumb" | "preview";
+  targetKind: ProgressiveTargetKind;
   enabled?: boolean;
   delayMs?: number;
   rapidScrubDelayMs?: number;
@@ -26,22 +57,25 @@ export function useProgressiveImage({
   crossOrigin,
   cacheSet,
 }: ProgressiveImageOptions) {
-  const isCached = Boolean(path && cacheSet?.has(path));
-  const [loadedPath, setLoadedPath] = useState<string | null>(isCached ? path : null);
-  const [error, setError] = useState(false);
+  const key = path ? progressiveCacheKey(targetKind, path) : null;
+  const isCached = Boolean(key && enabled && cacheSet?.has(key));
+  const [loadedKey, setLoadedKey] = useState<string | null>(isCached ? key : null);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
   const lastChangeTsRef = useRef<number>(0);
 
   useEffect(() => {
-    setError(false);
+    setFailedKey(null);
 
-    if (!path || !enabled) {
-      setLoadedPath(null);
+    if (!path || !key || !enabled) {
+      setLoadedKey(null);
       return;
     }
-    if (cacheSet?.has(path)) {
-      setLoadedPath(path);
+    if (cacheSet?.has(key)) {
+      setLoadedKey(key);
       return;
     }
+
+    setLoadedKey(null);
 
     let effectiveDelay = delayMs;
     if (rapidScrubDelayMs !== undefined) {
@@ -65,16 +99,17 @@ export function useProgressiveImage({
       loader.decoding = "async";
       loader.onload = () => {
         if (cancelled) return;
-        cacheSet?.add(path);
-        setLoadedPath(path);
-        setError(false);
+        cacheSet?.add(key);
+        setLoadedKey(key);
+        setFailedKey((cur) => (cur === key ? null : cur));
       };
       loader.onerror = () => {
         if (cancelled) return;
         if (attempt < maxRetries) {
           retryTimer = window.setTimeout(() => startLoad(attempt + 1), 220);
         } else {
-          setError(true);
+          setLoadedKey((cur) => (cur === key ? null : cur));
+          setFailedKey(key);
         }
       };
       const base = mediaUrl(targetKind, path);
@@ -93,10 +128,10 @@ export function useProgressiveImage({
         activeLoader.src = "";
       }
     };
-  }, [path, targetKind, enabled, delayMs, rapidScrubDelayMs, maxRetries, crossOrigin, cacheSet]);
+  }, [path, key, targetKind, enabled, delayMs, rapidScrubDelayMs, maxRetries, crossOrigin, cacheSet]);
 
   return {
-    isReady: Boolean(path && loadedPath === path),
-    error,
+    isReady: isProgressiveImageReady(path, targetKind, enabled, loadedKey, cacheSet),
+    error: isProgressiveImageError(path, targetKind, enabled, failedKey),
   };
 }

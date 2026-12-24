@@ -31,6 +31,8 @@ export interface Shot {
   hasEdits: boolean;
   modifiedMs: number;
   sizeBytes: number;
+  rawSummary?: SidecarSummary | null;
+  jpgSummary?: SidecarSummary | null;
 }
 
 export interface SidecarSummary {
@@ -44,6 +46,7 @@ export interface SidecarSummary {
 export type ShootingProfile = "general" | "landscape" | "portrait" | "street";
 export type FilmstripStackMode = "collapsed" | "expanded";
 export type SeriesKind = "similar" | "hdr" | "focusStack" | "panorama";
+export type SeriesOrigin = "auto" | "manualOverride" | "confirmed";
 export type SeriesFilter =
   | "all"
   | "anySeries"
@@ -51,6 +54,20 @@ export type SeriesFilter =
   | "focusStack"
   | "panorama"
   | "unpickedSeries";
+
+export interface SeriesScores {
+  hdr?: number | null;
+  focusStack?: number | null;
+  panorama?: number | null;
+}
+
+export interface SeriesTagMutationResult {
+  tag: string;
+  succeededPaths: string[];
+  failedPaths: string[];
+  warnings: string[];
+  errors: string[];
+}
 
 export interface SeriesWeights {
   visual: number;
@@ -68,6 +85,7 @@ export interface SeriesOverrides {
   detectHdr?: boolean;
   detectFocusStack?: boolean;
   detectPanorama?: boolean;
+  panoGraphEnabled?: boolean;
 }
 
 export interface SeriesConfig {
@@ -83,6 +101,7 @@ export interface SeriesConfig {
   detectHdr: boolean;
   detectFocusStack: boolean;
   detectPanorama: boolean;
+  panoGraphEnabled?: boolean;
   hdrMinEv: number;
   stackMinOwners: number;
 }
@@ -105,6 +124,10 @@ export interface SeriesDto {
   sharpestMember?: string | null;
   sharpnessScores?: Record<string, number>;
   memberShifts?: Record<string, [number, number]>;
+  origin?: SeriesOrigin;
+  revision?: number;
+  labels?: SeriesKind[];
+  scores?: SeriesScores;
 }
 
 export interface SeriesClustersEvent {
@@ -119,6 +142,7 @@ export interface SeriesUpdatedEvent {
   clusterPaths: string[];
   series: SeriesDto[];
   done: boolean;
+  warnings?: string[];
 }
 
 export interface ExifInfo {
@@ -137,6 +161,7 @@ export interface ExifInfo {
 export interface RecentFolder {
   path: string;
   lastStem: string | null;
+  lastShotId?: string | null;
   lastOpenedMs: number;
 }
 
@@ -207,6 +232,14 @@ export interface ImmichMetadataUpdate {
   summary: SidecarSummary;
 }
 
+export interface ImmichAlbumActionResult {
+  succeededPaths: string[];
+  failedPaths: string[];
+  succeededCount: number;
+  failedCount: number;
+  errors: string[];
+}
+
 export type BatchAction = "copy" | "move" | "symlink";
 
 export interface BatchResult {
@@ -214,6 +247,30 @@ export interface BatchResult {
   sidecarsProcessed: number;
   skipped: number;
   targetDir: string;
+  succeededPaths?: string[];
+  failedPaths?: string[];
+}
+
+export interface SidecarMutationBatchResult {
+  succeeded: [string, SidecarSummary][];
+  previous?: [string, SidecarSummary][];
+  failed: string[];
+  errors: string[];
+}
+
+export interface TrashResult {
+  trashed: string[];
+  failed: string[];
+}
+
+export interface TrashTargetMember {
+  path: string;
+  fileName: string;
+}
+
+export interface ResolvedTrashTargets {
+  paths: string[];
+  extraStackMembers: TrashTargetMember[];
 }
 
 export interface SidecarChangedEvent {
@@ -233,10 +290,10 @@ export const isWindows =
 export const isMac =
   typeof navigator !== "undefined" && /Macintosh|Mac OS X/i.test(navigator.userAgent);
 
-/** Compares two filesystem paths respecting case-insensitivity on Windows and macOS. */
+/** Compares canonicalized paths (exact on Linux/macOS to stay safe on case-sensitive APFS; case-insensitive on Windows). */
 export function pathsEqual(a: string | null | undefined, b: string | null | undefined): boolean {
   if (!a || !b) return false;
-  if (isWindows || isMac) {
+  if (isWindows) {
     return a.toLowerCase() === b.toLowerCase();
   }
   return a === b;

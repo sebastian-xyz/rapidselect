@@ -3,7 +3,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { X } from "lucide-react";
 import { useGalleryStore, useVisibleShots } from "../store/useGalleryStore";
 import { useT } from "../i18n";
+import { computeHistogramBins } from "../utils/inspectionOverlay";
 import { formatBytes, IMMICH_PATH_PREFIX, isImmichPath, mediaUrl, type ExifInfo } from "../types/gallery";
+
+function clearHistogramCanvas(canvas: HTMLCanvasElement | null) {
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#0e0e11";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+}
 
 export function InfoOverlay() {
   const t = useT();
@@ -42,15 +52,24 @@ export function InfoOverlay() {
   }, [shot]);
 
   // Compute live RGB histogram from fast thumbnail
+  const shotId = shot?.id ?? null;
+  const previewPath = shot?.previewPath ?? null;
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!shot || !canvas) return;
+    // Always clear previous histogram immediately when shot changes or disappears
+    clearHistogramCanvas(canvas);
+    if (!shotId || !previewPath || !canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
     let cancelled = false;
     const img = new Image();
     img.crossOrigin = "anonymous";
+    img.onerror = () => {
+      if (!cancelled) {
+        clearHistogramCanvas(canvas);
+      }
+    };
     img.onload = () => {
       if (cancelled) return;
       if (!sampleCanvasRef.current) {
@@ -62,32 +81,22 @@ export function InfoOverlay() {
       sample.width = w;
       sample.height = h;
       const sctx = sample.getContext("2d", { willReadFrequently: true });
-      if (!sctx) return;
+      if (!sctx) {
+        clearHistogramCanvas(canvas);
+        return;
+      }
+      sctx.clearRect(0, 0, w, h);
       sctx.drawImage(img, 0, 0, w, h);
 
       let data: Uint8ClampedArray;
       try {
         data = sctx.getImageData(0, 0, w, h).data;
       } catch {
+        clearHistogramCanvas(canvas);
         return;
       }
 
-      const r = new Uint32Array(256);
-      const g = new Uint32Array(256);
-      const b = new Uint32Array(256);
-      for (let i = 0; i < data.length; i += 4) {
-        r[data[i]]++;
-        g[data[i + 1]]++;
-        b[data[i + 2]]++;
-      }
-
-      // Normalize ignoring extreme clipping spikes (bin 0 and 255)
-      let maxVal = 1;
-      for (let i = 2; i < 254; i++) {
-        if (r[i] > maxVal) maxVal = r[i];
-        if (g[i] > maxVal) maxVal = g[i];
-        if (b[i] > maxVal) maxVal = b[i];
-      }
+      const { r, g, b, maxVal } = computeHistogramBins(data);
 
       const cw = canvas.width;
       const ch = canvas.height;
@@ -115,7 +124,7 @@ export function InfoOverlay() {
       drawChannel(b, "rgba(59, 130, 246, 0.55)");
       ctx.globalCompositeOperation = "source-over";
     };
-    img.src = mediaUrl("thumb", shot.previewPath);
+    img.src = mediaUrl("thumb", previewPath);
 
     return () => {
       cancelled = true;
@@ -123,7 +132,7 @@ export function InfoOverlay() {
       img.onerror = null;
       img.src = "";
     };
-  }, [shot]);
+  }, [shotId, previewPath]);
 
   if (!shot) return null;
 
@@ -153,7 +162,10 @@ export function InfoOverlay() {
           {t("infoHeading")}
         </span>
         <button
+          type="button"
           onClick={toggleInfo}
+          aria-label={t("close")}
+          title={t("close")}
           className="p-1 rounded hover:bg-[var(--ui-control)] text-[var(--ui-text-muted)] hover:text-[var(--ui-text)] cursor-pointer"
         >
           <X className="w-3.5 h-3.5" />
@@ -162,7 +174,14 @@ export function InfoOverlay() {
 
       {/* Live RGB Histogram */}
       <div className="rounded-lg overflow-hidden border border-[var(--ui-border)] bg-[#0e0e11]">
-        <canvas ref={canvasRef} width={256} height={84} className="w-full h-[84px] block" />
+        <canvas
+          ref={canvasRef}
+          width={256}
+          height={84}
+          role="img"
+          aria-label={`${t("infoHeading")}: ${shot.displayName}`}
+          className="w-full h-[84px] block"
+        />
       </div>
 
       <div className="space-y-2">

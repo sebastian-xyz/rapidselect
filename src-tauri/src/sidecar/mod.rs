@@ -9,5 +9,6 @@ pub use rrdata::{
     update_sidecar,
 };
 pub use xmp::{
-    get_darktable_xmp_path, get_xmp_path, read_xmp_summary, resolve_xmp_path, sync_summary_to_xmp,
+    MAX_XMP_BYTES, get_darktable_xmp_path, get_xmp_path, read_xmp_summary, resolve_xmp_path,
+    resolve_xmp_paths, sync_summary_to_specific_xmp_paths, sync_summary_to_xmp,
 };
